@@ -1,5 +1,4 @@
 import { log } from "./index";
-import { encodeFunctionData, parseAbi } from "viem";
 
 const OPENSEA_API_BASE = "https://api.opensea.io/api/v2";
 const APECHAIN = "ape_chain";
@@ -137,22 +136,25 @@ export async function getFulfillmentData(
   fulfillerAddress: string
 ): Promise<any | null> {
   try {
+    const requestBody = {
+      listing: {
+        hash: orderHash,
+        chain: APECHAIN,
+        protocol_address: protocolAddress,
+      },
+      fulfiller: {
+        address: fulfillerAddress,
+      },
+    };
+    log(`Fulfillment request: ${JSON.stringify(requestBody)}`, "opensea");
+
     const res = await fetch(`${OPENSEA_API_BASE}/listings/fulfillment_data`, {
       method: "POST",
       headers: {
         ...headers(),
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
-        listing: {
-          hash: orderHash,
-          chain: APECHAIN,
-          protocol_address: protocolAddress,
-        },
-        fulfiller: {
-          address: fulfillerAddress,
-        },
-      }),
+      body: JSON.stringify(requestBody),
     });
 
     if (!res.ok) {
@@ -162,8 +164,11 @@ export async function getFulfillmentData(
     }
 
     const data = await res.json();
-    if (!data?.fulfillment_data?.transaction) {
-      log(`OpenSea fulfillment response missing transaction data for order ${orderHash}: ${JSON.stringify(data).slice(0, 500)}`, "opensea");
+    const txn = data?.fulfillment_data?.transaction;
+    if (txn) {
+      log(`Fulfillment OK for ${orderHash}: to=${txn.to}, hasData=${!!txn.data}, hasInputData=${!!txn.input_data}, fn=${txn.function?.slice(0, 60) || 'none'}, value=${txn.value}`, "opensea");
+    } else {
+      log(`Fulfillment response missing transaction for ${orderHash}: ${JSON.stringify(data).slice(0, 500)}`, "opensea");
     }
     return data;
   } catch (err: any) {

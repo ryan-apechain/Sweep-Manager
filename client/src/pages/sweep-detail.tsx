@@ -291,9 +291,14 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
       });
       const data = await res.json();
       const batchItems: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = data?.items || [];
+      const fulfillErrors: string[] = data?.errors || [];
+      const totalQueued: number = data?.totalQueued || 0;
 
       if (batchItems.length === 0) {
-        toast({ title: "No purchases to execute", description: "All queued items have been processed or none are available." });
+        const desc = totalQueued > 0 && fulfillErrors.length > 0
+          ? `${totalQueued} queued items failed to get fulfillment data. First error: ${fulfillErrors[0]?.split(': ').slice(-1)[0] || 'Unknown error'}`
+          : "All queued items have been processed or none are available.";
+        toast({ title: "No purchases to execute", description: desc, variant: fulfillErrors.length > 0 ? "destructive" : "default" });
         setProgress(null);
         isExecutingRef.current = false;
         return;

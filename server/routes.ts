@@ -197,12 +197,10 @@ export async function registerRoutes(
         return res.json({ items: [] });
       }
 
-      const escrowAddress = clientContractAddress || process.env.ESCROW_CONTRACT_ADDRESS;
-      const fulfillerAddr = escrowAddress || walletAddress;
-
-      console.log(`[batch-fulfill] Sweep ${id}: ${purchases.length} queued purchases, fulfiller=${fulfillerAddr}`);
+      console.log(`[batch-fulfill] Sweep ${id}: ${purchases.length} queued purchases, walletAddress=${walletAddress}`);
 
       const items: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = [];
+      const errors: string[] = [];
 
       for (const purchase of purchases) {
         try {
@@ -210,47 +208,64 @@ export async function registerRoutes(
           const fulfillment = await getFulfillmentData(
             purchase.orderHash,
             purchase.protocolAddress || "",
-            fulfillerAddr
+            walletAddress
           );
 
-          const txn = fulfillment?.fulfillment_data?.transaction;
-          if (txn) {
-            let encodedData = txn.data;
-            if (!encodedData && txn.input_data && txn.function) {
-              try {
-                const fnSig = txn.function as string;
-                const iface = new ethers.Interface([`function ${fnSig}`]);
-                const fnName = fnSig.split("(")[0];
-                encodedData = iface.encodeFunctionData(fnName, Object.values(txn.input_data));
-                console.log(`[batch-fulfill] Encoded calldata for purchase ${purchase.id} using ${fnName} (${encodedData.slice(0, 20)}...)`);
-              } catch (encodeErr: any) {
-                console.error(`[batch-fulfill] Failed to encode calldata for purchase ${purchase.id}: ${encodeErr.message}. Function: ${txn.function}`);
-              }
-            }
+          if (!fulfillment) {
+            const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): OpenSea returned no fulfillment data`;
+            console.log(`[batch-fulfill] ${msg}`);
+            errors.push(msg);
+            continue;
+          }
 
-            if (encodedData && txn.to) {
-              fulfillment.fulfillment_data.transaction.data = encodedData;
-              console.log(`[batch-fulfill] Got valid fulfillment for purchase ${purchase.id}, target=${txn.to}`);
-              items.push({
-                purchaseId: purchase.id,
-                tokenId: purchase.tokenId,
-                price: purchase.price,
-                fulfillment,
-              });
-            } else {
-              console.log(`[batch-fulfill] Fulfillment has transaction but missing encoded data or target for purchase ${purchase.id}. to=${txn.to}, hasData=${!!encodedData}, function=${txn.function}`);
+          const txn = fulfillment?.fulfillment_data?.transaction;
+          if (!txn) {
+            const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): fulfillment response missing transaction. Keys: ${Object.keys(fulfillment).join(', ')}`;
+            console.log(`[batch-fulfill] ${msg}`);
+            errors.push(msg);
+            continue;
+          }
+
+          let encodedData = txn.data;
+          if (!encodedData && txn.input_data && txn.function) {
+            try {
+              const fnSig = txn.function as string;
+              const iface = new ethers.Interface([`function ${fnSig}`]);
+              const fnName = fnSig.split("(")[0];
+              encodedData = iface.encodeFunctionData(fnName, Object.values(txn.input_data));
+              console.log(`[batch-fulfill] Encoded calldata for purchase ${purchase.id} using ${fnName} (${encodedData.slice(0, 20)}...)`);
+            } catch (encodeErr: any) {
+              const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): encoding failed - ${encodeErr.message}`;
+              console.error(`[batch-fulfill] ${msg}`);
+              errors.push(msg);
+              continue;
             }
+          }
+
+          if (encodedData && txn.to) {
+            fulfillment.fulfillment_data.transaction.data = encodedData;
+            console.log(`[batch-fulfill] Got valid fulfillment for purchase ${purchase.id}, target=${txn.to}, value=${txn.value}`);
+            items.push({
+              purchaseId: purchase.id,
+              tokenId: purchase.tokenId,
+              price: purchase.price,
+              fulfillment,
+            });
           } else {
-            console.log(`[batch-fulfill] Fulfillment missing transaction data for purchase ${purchase.id}. Response keys: ${fulfillment ? Object.keys(fulfillment).join(', ') : 'null'}. Full response: ${JSON.stringify(fulfillment).slice(0, 500)}`);
+            const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): missing encoded data or target. to=${txn.to}, hasData=${!!encodedData}`;
+            console.log(`[batch-fulfill] ${msg}`);
+            errors.push(msg);
           }
         } catch (err: any) {
-          console.error(`[batch-fulfill] Fulfillment error for purchase ${purchase.id}: ${err.message}`);
+          const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): ${err.message}`;
+          console.error(`[batch-fulfill] ${msg}`);
+          errors.push(msg);
         }
       }
 
-      console.log(`[batch-fulfill] Returning ${items.length} valid items out of ${purchases.length} purchases`);
+      console.log(`[batch-fulfill] Returning ${items.length} valid items out of ${purchases.length} purchases. Errors: ${errors.length}`);
 
-      res.json({ items });
+      res.json({ items, errors: errors.length > 0 ? errors : undefined, totalQueued: purchases.length });
     } catch (error) {
       console.error("Error in batch fulfillment:", error);
       res.status(500).json({ message: "Failed to process batch fulfillment" });
