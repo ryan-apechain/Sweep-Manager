@@ -1,12 +1,11 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useRoute, Link } from "wouter";
-import { useAccount } from "wagmi";
+import { useAccount, useSendTransaction, useWaitForTransactionReceipt } from "wagmi";
 import { formatEther } from "viem";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
-import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient } from "@/lib/queryClient";
@@ -36,10 +35,14 @@ import {
   AlertCircle,
   Loader2,
   ArrowDownToLine,
+  Activity,
+  ShoppingCart,
+  Search,
+  Zap,
 } from "lucide-react";
-import type { Sweep } from "@shared/schema";
+import type { Sweep, SweepActivityLog, SweepPurchase } from "@shared/schema";
 import { format, formatDistanceToNow } from "date-fns";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useCallback } from "react";
 
 function getStatusColor(status: string) {
   switch (status) {
@@ -139,6 +142,282 @@ function TxStatusBanner({ isPending, isConfirming, hash, error, onReset, label }
   );
 }
 
+function getActivityIcon(action: string) {
+  switch (action) {
+    case "scan": return Search;
+    case "queued": return ShoppingCart;
+    case "purchased": return CheckCircle2;
+    case "completed": return CheckCircle2;
+    case "failed": return AlertCircle;
+    case "error": return AlertCircle;
+    default: return Activity;
+  }
+}
+
+function getActivityColor(action: string) {
+  switch (action) {
+    case "purchased": return "text-emerald-400";
+    case "completed": return "text-violet-400";
+    case "queued": return "text-blue-400";
+    case "scan": return "text-muted-foreground";
+    case "failed":
+    case "error": return "text-destructive";
+    default: return "text-muted-foreground";
+  }
+}
+
+function SweepActivitySection({ sweepId }: { sweepId: string }) {
+  const { data: logs, isLoading } = useQuery<SweepActivityLog[]>({
+    queryKey: ["/api/sweeps", sweepId, "activity"],
+    queryFn: async () => {
+      const res = await fetch(`/api/sweeps/${sweepId}/activity?limit=20`);
+      if (!res.ok) throw new Error("Failed to fetch activity");
+      return res.json();
+    },
+    refetchInterval: 15000,
+  });
+
+  if (isLoading) {
+    return (
+      <Card>
+        <CardContent className="p-5">
+          <Skeleton className="h-32" />
+        </CardContent>
+      </Card>
+    );
+  }
+
+  return (
+    <Card>
+      <CardContent className="p-5">
+        <div className="flex items-center gap-2 text-sm font-semibold text-foreground mb-4">
+          <Activity className="w-4 h-4 text-primary" />
+          Sweep Activity
+        </div>
+
+        {!logs || logs.length === 0 ? (
+          <div className="text-center py-6">
+            <Search className="w-8 h-8 text-muted-foreground/40 mx-auto mb-2" />
+            <p className="text-sm text-muted-foreground">No activity yet</p>
+            <p className="text-xs text-muted-foreground mt-1">The sweep engine will scan for listings at each interval</p>
+          </div>
+        ) : (
+          <div className="space-y-0 divide-y divide-border">
+            {logs.map((log) => {
+              const Icon = getActivityIcon(log.action);
+              const color = getActivityColor(log.action);
+              return (
+                <div key={log.id} className="flex items-start gap-3 py-3" data-testid={`activity-log-${log.id}`}>
+                  <Icon className={`w-4 h-4 flex-shrink-0 mt-0.5 ${color}`} />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm text-foreground">{log.message}</p>
+                    <div className="flex items-center gap-3 mt-1">
+                      <span className="text-xs text-muted-foreground">
+                        {formatDistanceToNow(new Date(log.createdAt), { addSuffix: true })}
+                      </span>
+                      {(log.listingsFound ?? 0) > 0 && (
+                        <span className="text-xs text-muted-foreground">
+                          {log.listingsFound} found
+                        </span>
+                      )}
+                      {(log.itemsPurchased ?? 0) > 0 && (
+                        <Badge variant="outline" className="text-xs no-default-hover-elevate no-default-active-elevate bg-emerald-500/10 text-emerald-400 border-emerald-500/20">
+                          +{log.itemsPurchased} queued
+                        </Badge>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Sweep }) {
+  const { address } = useAccount();
+  const { toast } = useToast();
+  const [executingId, setExecutingId] = useState<string | null>(null);
+
+  const { data: purchases, isLoading } = useQuery<SweepPurchase[]>({
+    queryKey: ["/api/sweeps", sweepId, "purchases"],
+    queryFn: async () => {
+      const res = await fetch(`/api/sweeps/${sweepId}/purchases`);
+      if (!res.ok) throw new Error("Failed to fetch purchases");
+      return res.json();
+    },
+    refetchInterval: 10000,
+  });
+
+  const { sendTransaction, data: txHash, isPending: isSending } = useSendTransaction();
+  const { data: txReceipt, isLoading: isConfirming } = useWaitForTransactionReceipt({ hash: txHash });
+
+  const fulfillMutation = useMutation({
+    mutationFn: async (purchaseId: string) => {
+      const res = await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/${purchaseId}/fulfill`, {
+        walletAddress: address,
+      });
+      return res.json();
+    },
+  });
+
+  const completeMutation = useMutation({
+    mutationFn: async ({ purchaseId, txHash, status }: { purchaseId: string; txHash?: string; status: string }) => {
+      const res = await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/${purchaseId}/complete`, {
+        txHash,
+        status,
+        walletAddress: address,
+      });
+      return res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/sweeps/detail", sweepId] });
+      queryClient.invalidateQueries({ queryKey: ["/api/sweeps", sweepId, "purchases"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/sweeps", sweepId, "activity"] });
+    },
+  });
+
+  const executePurchase = useCallback(async (purchase: SweepPurchase) => {
+    if (!address) return;
+    setExecutingId(purchase.id);
+
+    try {
+      const result = await fulfillMutation.mutateAsync(purchase.id);
+      const fulfillment = result.fulfillment;
+
+      if (!fulfillment?.fulfillment_data?.transaction) {
+        toast({ title: "Error", description: "Could not get transaction data from OpenSea", variant: "destructive" });
+        setExecutingId(null);
+        return;
+      }
+
+      const txData = fulfillment.fulfillment_data.transaction;
+
+      sendTransaction(
+        {
+          to: txData.to as `0x${string}`,
+          data: txData.data as `0x${string}`,
+          value: txData.value ? BigInt(txData.value) : BigInt(0),
+        },
+        {
+          onError: (err: Error) => {
+            toast({ title: "Transaction rejected", description: err.message.slice(0, 150), variant: "destructive" });
+            completeMutation.mutate({ purchaseId: purchase.id, status: "failed" });
+            setExecutingId(null);
+          },
+        }
+      );
+    } catch (err: any) {
+      toast({ title: "Purchase failed", description: err.message, variant: "destructive" });
+      setExecutingId(null);
+    }
+  }, [address, fulfillMutation, sendTransaction, toast, completeMutation]);
+
+  useEffect(() => {
+    if (txReceipt && executingId) {
+      completeMutation.mutate({
+        purchaseId: executingId,
+        txHash: txReceipt.transactionHash,
+        status: txReceipt.status === "success" ? "confirmed" : "failed",
+      });
+      toast({
+        title: txReceipt.status === "success" ? "NFT Purchased" : "Purchase Failed",
+        description: txReceipt.status === "success"
+          ? "Successfully acquired an NFT from this collection!"
+          : "The purchase transaction failed on-chain.",
+        variant: txReceipt.status === "success" ? "default" : "destructive",
+      });
+      setExecutingId(null);
+    }
+  }, [txReceipt]);
+
+  const isOwner = address?.toLowerCase() === sweep.walletAddress.toLowerCase();
+
+  if (isLoading) {
+    return (
+      <Card>
+        <CardContent className="p-5">
+          <Skeleton className="h-20" />
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (!purchases || purchases.length === 0) return null;
+
+  return (
+    <Card className="border-blue-500/20">
+      <CardContent className="p-5">
+        <div className="flex items-center justify-between gap-2 mb-4">
+          <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <ShoppingCart className="w-4 h-4 text-blue-400" />
+            Pending Purchases ({purchases.length})
+          </div>
+          {purchases.length > 0 && isOwner && (
+            <Badge variant="outline" className="no-default-hover-elevate no-default-active-elevate bg-blue-500/10 text-blue-400 border-blue-500/20 text-xs">
+              Awaiting execution
+            </Badge>
+          )}
+        </div>
+
+        <div className="space-y-3">
+          {purchases.map((purchase) => {
+            const isExecuting = executingId === purchase.id;
+            const price = parseFloat(purchase.price);
+            return (
+              <div
+                key={purchase.id}
+                className="flex items-center justify-between gap-3 p-3 rounded-md bg-muted/30"
+                data-testid={`purchase-item-${purchase.id}`}
+              >
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-foreground">
+                    Token #{purchase.tokenId}
+                  </p>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    {price.toFixed(4)} APE
+                  </p>
+                </div>
+
+                {isOwner && (
+                  <Button
+                    size="sm"
+                    onClick={() => executePurchase(purchase)}
+                    disabled={isExecuting || isSending || isConfirming || !!executingId}
+                    className="gap-1.5"
+                    data-testid={`button-buy-${purchase.id}`}
+                  >
+                    {isExecuting ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        {isConfirming ? "Confirming..." : isSending ? "Sign..." : "Loading..."}
+                      </>
+                    ) : (
+                      <>
+                        <Zap className="w-3.5 h-3.5" />
+                        Buy
+                      </>
+                    )}
+                  </Button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {isOwner && (
+          <p className="text-xs text-muted-foreground mt-3">
+            Each purchase requires a wallet signature. The sweep engine finds eligible listings and queues them here for your approval.
+          </p>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function SweepDetail() {
   const [match, params] = useRoute("/sweep/:id");
   const { address, isConnected } = useAccount();
@@ -163,6 +442,7 @@ export default function SweepDetail() {
   const { data: sweep, isLoading } = useQuery<Sweep>({
     queryKey: ["/api/sweeps/detail", id],
     enabled: !!id,
+    refetchInterval: 15000,
   });
 
   const sweepWallet = sweep?.walletAddress;
@@ -179,6 +459,7 @@ export default function SweepDetail() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/sweeps"] });
       queryClient.invalidateQueries({ queryKey: ["/api/sweeps/detail", id] });
+      queryClient.invalidateQueries({ queryKey: ["/api/sweeps", id, "activity"] });
       toast({ title: "Sweep updated" });
     },
     onError: (error: Error) => {
@@ -385,6 +666,12 @@ export default function SweepDetail() {
           )}
         </CardContent>
       </Card>
+
+      {sweep.status === "active" && (
+        <PurchaseQueueSection sweepId={id} sweep={sweep} />
+      )}
+
+      <SweepActivitySection sweepId={id} />
 
       <Card>
         <CardContent className="p-5">

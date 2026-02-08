@@ -1,18 +1,19 @@
 # ApeChain Sweep Manager
 
 ## Overview
-A web3 application for setting up and managing automated NFT collection sweeps on ApeChain. Users can configure sweeps with budget, timing, and parameter constraints, then deposit funds into an on-chain escrow smart contract for automated execution.
+A web3 application for setting up and managing automated NFT collection sweeps on ApeChain. Users can configure sweeps with budget, timing, and parameter constraints, then deposit funds into an on-chain escrow smart contract. A server-side sweep engine queries OpenSea for eligible listings and queues purchases for the user's wallet to execute.
 
 ## Tech Stack
 - **Frontend**: React + TypeScript + Vite, Tailwind CSS dark theme
 - **Wallet**: RainbowKit + wagmi + viem (ApeChain network, chain ID 33139)
 - **Backend**: Express.js, PostgreSQL with Drizzle ORM
 - **Smart Contract**: Solidity ^0.8.20 (SweepEscrow.sol) compiled via solc
+- **NFT Marketplace**: OpenSea API v2 (ApeChain chain)
 - **UI Components**: Shadcn/ui
 
 ## Architecture
 - `client/src/` - React frontend
-  - `pages/` - Dashboard, Create Sweep, Sweep Detail
+  - `pages/` - Dashboard, Create Sweep, Sweep Detail (with activity log + purchase queue)
   - `components/` - Header, SweepCard, StatsOverview, EmptyState, DeployContract
   - `lib/wagmi.ts` - RainbowKit/wagmi configuration for ApeChain
   - `lib/useEscrow.ts` - Wagmi hooks for contract deploy, deposit, withdraw, cancel
@@ -21,11 +22,30 @@ A web3 application for setting up and managing automated NFT collection sweeps o
   - `SweepEscrow.sol` - Escrow contract for holding sweep funds
   - `compile.cjs` - Compilation script using solc
 - `server/` - Express backend
-  - `routes.ts` - API endpoints for sweep CRUD + contract address management
+  - `routes.ts` - API endpoints for sweep CRUD, activity logs, purchases, fulfillment
   - `storage.ts` - Database storage interface
+  - `opensea.ts` - OpenSea API v2 client for ApeChain listing queries + fulfillment
+  - `sweep-engine.ts` - Automated sweep engine with interval-based polling
   - `db.ts` - PostgreSQL connection
   - `seed.ts` - Demo seed data
-- `shared/schema.ts` - Drizzle schema + Zod validation
+- `shared/schema.ts` - Drizzle schema + Zod validation (sweeps, activity_logs, purchases)
+
+## Sweep Engine
+- Runs every 30 seconds, checks all active sweeps
+- For each sweep due for a check (based on intervalMinutes):
+  1. Queries OpenSea API for collection listings on ApeChain
+  2. Filters by maxPricePerItem, remaining budget, max quantity
+  3. De-duplicates against already-queued orders
+  4. Queues eligible listings as purchases
+- Auto-completes sweeps when: time window expires, budget spent, or max quantity reached
+- All activity logged to sweep_activity_logs table
+
+## Purchase Flow
+1. Engine finds eligible listings → queues as `sweep_purchases` (status: queued)
+2. User sees pending purchases on sweep detail page
+3. User clicks "Buy" → server fetches fulfillment data from OpenSea
+4. Client signs Seaport transaction via wallet
+5. On confirmation, server updates sweep progress (items acquired, amount spent)
 
 ## Smart Contract
 - **SweepEscrow.sol**: Holds APE deposits per sweep, tracks owner/balance/totalDeposited/active
@@ -39,8 +59,17 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 - `POST /api/sweeps` - Create sweep
 - `PATCH /api/sweeps/:id/status` - Update sweep status (validated against enum)
 - `POST /api/sweeps/:id/deposit` - Record deposit tx hash
+- `GET /api/sweeps/:id/activity` - Get sweep activity logs
+- `GET /api/sweeps/:id/purchases` - Get queued purchases
+- `POST /api/sweeps/:id/purchases/:purchaseId/fulfill` - Get OpenSea fulfillment data
+- `POST /api/sweeps/:id/purchases/:purchaseId/complete` - Record purchase result
 - `GET /api/contract-address` - Get deployed escrow contract address
 - `POST /api/contract-address` - Set contract address (one-time, immutable)
+
+## Database Tables
+- `sweeps` - Sweep configurations with budget, timing, status, progress
+- `sweep_activity_logs` - Engine activity log (scans, queued items, purchases, errors)
+- `sweep_purchases` - Individual purchase queue items with order hash, price, status, tx hash
 
 ## Branding
 - ApeChain brand: dark navy backgrounds, primary blue (#0054FA), DM Sans typography
@@ -49,10 +78,12 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 ## Environment Variables
 - `DATABASE_URL` - PostgreSQL connection
 - `VITE_WALLETCONNECT_PROJECT_ID` - WalletConnect project ID for RainbowKit
+- `OPENSEA_API_KEY` - OpenSea API key for marketplace queries
 - `ESCROW_CONTRACT_ADDRESS` - (optional) Pre-deployed escrow contract address
 
 ## Recent Changes
+- 2026-02-08: Added automated sweep engine with OpenSea API v2 integration
+- 2026-02-08: Added purchase queue, fulfillment flow, and activity logging
+- 2026-02-08: Added sweep_activity_logs and sweep_purchases database tables
 - 2026-02-08: Added SweepEscrow smart contract with on-chain deposit/withdraw/cancel
-- 2026-02-08: Integrated wagmi hooks for real blockchain transactions
-- 2026-02-08: Added contract deployment flow and address management
 - 2026-02-08: Initial MVP build with RainbowKit wallet connection, sweep CRUD, ApeChain branding

@@ -21,6 +21,7 @@ export const sweeps = pgTable("sweeps", {
   depositTxHash: text("deposit_tx_hash"),
   itemsAcquired: integer("items_acquired").notNull().default(0),
   amountSpent: numeric("amount_spent", { precision: 30, scale: 18 }).notNull().default("0"),
+  lastCheckedAt: timestamp("last_checked_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -29,6 +30,7 @@ export const insertSweepSchema = createInsertSchema(sweeps).omit({
   createdAt: true,
   itemsAcquired: true,
   amountSpent: true,
+  lastCheckedAt: true,
 }).extend({
   totalBudget: z.string().min(1, "Budget is required"),
   collectionAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/, "Invalid contract address"),
@@ -43,6 +45,38 @@ export const insertSweepSchema = createInsertSchema(sweeps).omit({
 
 export type InsertSweep = z.infer<typeof insertSweepSchema>;
 export type Sweep = typeof sweeps.$inferSelect;
+
+export const sweepActivityLogs = pgTable("sweep_activity_logs", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  sweepId: varchar("sweep_id").notNull(),
+  action: text("action").notNull(),
+  message: text("message").notNull(),
+  listingsFound: integer("listings_found").default(0),
+  itemsPurchased: integer("items_purchased").default(0),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export type SweepActivityLog = typeof sweepActivityLogs.$inferSelect;
+
+export const purchaseQueueStatusEnum = ["queued", "pending_signature", "submitted", "confirmed", "failed", "expired"] as const;
+export type PurchaseQueueStatus = typeof purchaseQueueStatusEnum[number];
+
+export const sweepPurchases = pgTable("sweep_purchases", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  sweepId: varchar("sweep_id").notNull(),
+  orderHash: text("order_hash").notNull(),
+  tokenId: text("token_id").notNull(),
+  collectionAddress: text("collection_address").notNull(),
+  price: numeric("price", { precision: 30, scale: 18 }).notNull(),
+  currency: text("currency").default("APE"),
+  protocolAddress: text("protocol_address"),
+  fulfillmentData: text("fulfillment_data"),
+  status: text("status").notNull().default("queued"),
+  txHash: text("tx_hash"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export type SweepPurchase = typeof sweepPurchases.$inferSelect;
 
 export const users = pgTable("users", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),

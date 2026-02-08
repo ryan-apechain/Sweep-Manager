@@ -4,12 +4,17 @@ import { storage } from "./storage";
 import { insertSweepSchema } from "@shared/schema";
 import { z } from "zod";
 import { seedDatabase } from "./seed";
+import { startSweepEngine } from "./sweep-engine";
+import { getFulfillmentData } from "./opensea";
 
 export async function registerRoutes(
   httpServer: Server,
   app: Express
 ): Promise<Server> {
   await seedDatabase().catch((err) => console.error("Seed error:", err));
+
+  startSweepEngine();
+
   app.get("/api/sweeps/:walletAddress", async (req, res) => {
     try {
       const { walletAddress } = req.params;
@@ -86,6 +91,139 @@ export async function registerRoutes(
     } catch (error) {
       console.error("Error recording deposit:", error);
       res.status(500).json({ message: "Failed to record deposit" });
+    }
+  });
+
+  app.get("/api/sweeps/:id/activity", async (req, res) => {
+    try {
+      const { id } = req.params;
+      const limit = parseInt(req.query.limit as string) || 50;
+      const logs = await storage.getActivityLogs(id, limit);
+      res.json(logs);
+    } catch (error) {
+      console.error("Error fetching activity:", error);
+      res.status(500).json({ message: "Failed to fetch activity" });
+    }
+  });
+
+  app.get("/api/sweeps/:id/purchases", async (req, res) => {
+    try {
+      const { id } = req.params;
+      const purchases = await storage.getQueuedPurchases(id);
+      res.json(purchases);
+    } catch (error) {
+      console.error("Error fetching purchases:", error);
+      res.status(500).json({ message: "Failed to fetch purchases" });
+    }
+  });
+
+  app.post("/api/sweeps/:id/purchases/:purchaseId/fulfill", async (req, res) => {
+    try {
+      const { id, purchaseId } = req.params;
+      const { walletAddress } = req.body;
+
+      if (!walletAddress) {
+        return res.status(400).json({ message: "Wallet address required" });
+      }
+
+      const sweep = await storage.getSweep(id);
+      if (!sweep) {
+        return res.status(404).json({ message: "Sweep not found" });
+      }
+
+      if (sweep.walletAddress.toLowerCase() !== walletAddress.toLowerCase()) {
+        return res.status(403).json({ message: "Not authorized" });
+      }
+
+      const purchases = await storage.getQueuedPurchases(id);
+      const purchase = purchases.find(p => p.id === purchaseId);
+      if (!purchase) {
+        return res.status(404).json({ message: "Purchase not found or already processed" });
+      }
+
+      const fulfillment = await getFulfillmentData(
+        purchase.orderHash,
+        purchase.protocolAddress || "",
+        walletAddress
+      );
+
+      if (!fulfillment) {
+        await storage.updatePurchaseStatus(purchaseId, "failed");
+        return res.status(502).json({ message: "Failed to get fulfillment data from OpenSea" });
+      }
+
+      await storage.updatePurchaseStatus(purchaseId, "pending_signature");
+
+      res.json({ fulfillment, purchaseId });
+    } catch (error) {
+      console.error("Error getting fulfillment:", error);
+      res.status(500).json({ message: "Failed to get fulfillment data" });
+    }
+  });
+
+  app.post("/api/sweeps/:id/purchases/:purchaseId/complete", async (req, res) => {
+    try {
+      const { id, purchaseId } = req.params;
+      const { txHash, status, walletAddress } = req.body;
+
+      if (!walletAddress) {
+        return res.status(400).json({ message: "Wallet address required" });
+      }
+
+      const sweep = await storage.getSweep(id);
+      if (!sweep) {
+        return res.status(404).json({ message: "Sweep not found" });
+      }
+
+      if (sweep.walletAddress.toLowerCase() !== walletAddress.toLowerCase()) {
+        return res.status(403).json({ message: "Not authorized" });
+      }
+
+      const validStatuses = ["confirmed", "failed"];
+      if (!validStatuses.includes(status)) {
+        return res.status(400).json({ message: "Invalid status" });
+      }
+
+      const purchase = await storage.updatePurchaseStatus(
+        purchaseId,
+        status,
+        txHash
+      );
+
+      if (!purchase) {
+        return res.status(404).json({ message: "Purchase not found" });
+      }
+
+      if (status === "confirmed" && txHash) {
+        const newItemsAcquired = sweep.itemsAcquired + 1;
+        const purchasePrice = parseFloat(purchase.price);
+        const newAmountSpent = (parseFloat(sweep.amountSpent) + purchasePrice).toString();
+        await storage.updateSweepProgress(id, newItemsAcquired, newAmountSpent);
+
+        await storage.addActivityLog(
+          id,
+          "purchased",
+          `Purchased token #${purchase.tokenId} for ${purchasePrice.toFixed(4)} APE (tx: ${txHash?.slice(0, 10)}...)`,
+          0,
+          1
+        );
+
+        if (sweep.maxQuantity && newItemsAcquired >= sweep.maxQuantity) {
+          await storage.updateSweepStatus(id, "completed");
+          await storage.addActivityLog(id, "completed", `Target quantity of ${sweep.maxQuantity} items reached.`);
+        }
+      } else if (status === "failed") {
+        await storage.addActivityLog(
+          id,
+          "failed",
+          `Purchase of token #${purchase.tokenId} failed.`
+        );
+      }
+
+      res.json(purchase);
+    } catch (error) {
+      console.error("Error completing purchase:", error);
+      res.status(500).json({ message: "Failed to complete purchase" });
     }
   });
 
