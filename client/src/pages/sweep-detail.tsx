@@ -69,6 +69,38 @@ function getStatusColor(status: string) {
   }
 }
 
+function sanitizeValues(value: any): any {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return value;
+  if (Array.isArray(value)) return value.map(sanitizeValues);
+  if (typeof value === 'object') {
+    if ('type' in value && value.type === 'BigNumber' && 'hex' in value) return value.hex;
+    if ('hex' in value && typeof value.hex === 'string' && Object.keys(value).length <= 2) return value.hex;
+    const result: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value)) {
+      result[k] = sanitizeValues(v);
+    }
+    return result;
+  }
+  return value;
+}
+
+function structToArray(value: any): any {
+  if (value === null || value === undefined) return value;
+  if (typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(structToArray);
+  return Object.values(value).map(structToArray);
+}
+
+function cleanFnSig(fnSig: string): string {
+  let clean = fnSig;
+  clean = clean.replace(/\b(memory|calldata|storage|indexed)\b/g, '');
+  clean = clean.replace(/\bpayable\s+/g, '');
+  clean = clean.replace(/\s+\w+\s*(?=[,\)\]])/g, '');
+  clean = clean.replace(/\s+/g, ' ').replace(/\( /g, '(').replace(/ \)/g, ')').replace(/ ,/g, ',');
+  return clean;
+}
+
 function InfoRow({ icon: Icon, label, value, mono = false }: { icon: any; label: string; value: string; mono?: boolean }) {
   return (
     <div className="flex items-start justify-between gap-4 py-3">
@@ -311,12 +343,51 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
 
       for (const item of batchItems) {
         const txData = item.fulfillment?.fulfillment_data?.transaction;
-        if (!txData?.to || !txData?.data) {
-          console.warn("Skipping item with missing fulfillment transaction data:", item.purchaseId);
+        if (!txData?.to) {
+          console.warn("Skipping item with missing target address:", item.purchaseId);
           continue;
         }
+
+        let calldata = txData.data as `0x${string}` | undefined;
+
+        if (!calldata && txData.input_data && txData.function) {
+          try {
+            const { Interface } = await import('ethers');
+            const fnSig = txData.function as string;
+            const sanitized = sanitizeValues(txData.input_data);
+            const paramValues = Object.values(sanitized);
+
+            const approaches = [
+              { name: 'named', sig: fnSig, vals: paramValues },
+              { name: 'cleaned', sig: cleanFnSig(fnSig), vals: paramValues },
+              { name: 'array', sig: fnSig, vals: paramValues.map(structToArray) },
+              { name: 'cleaned+array', sig: cleanFnSig(fnSig), vals: paramValues.map(structToArray) },
+            ];
+
+            for (const { name, sig, vals } of approaches) {
+              try {
+                const iface = new Interface([`function ${sig}`]);
+                const fnName = sig.split("(")[0];
+                calldata = iface.encodeFunctionData(fnName, vals) as `0x${string}`;
+                console.log(`Client encoded (${name}) for ${item.purchaseId}: ${calldata.slice(0, 20)}...`);
+                break;
+              } catch (e: any) {
+                console.log(`Client ${name} failed for ${item.purchaseId}: ${e.message?.slice(0, 100)}`);
+              }
+            }
+          } catch (encErr: any) {
+            console.warn(`Client encoding import failed for ${item.purchaseId}:`, encErr.message?.slice(0, 200));
+          }
+          if (!calldata) continue;
+        }
+
+        if (!calldata) {
+          console.warn("Skipping item with no calldata:", item.purchaseId);
+          continue;
+        }
+
         targets.push(txData.to as `0x${string}`);
-        calldatas.push(txData.data as `0x${string}`);
+        calldatas.push(calldata);
         values.push(txData.value ? BigInt(txData.value) : BigInt(0));
         purchaseIds.push(item.purchaseId);
       }

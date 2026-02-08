@@ -8,6 +8,72 @@ import { startSweepEngine } from "./sweep-engine";
 import { getFulfillmentData } from "./opensea";
 import { ethers } from "ethers";
 
+function sanitizeForAbi(value: any): any {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return value;
+  if (Array.isArray(value)) return value.map(sanitizeForAbi);
+  if (typeof value === 'object') {
+    if ('type' in value && value.type === 'BigNumber' && 'hex' in value) return value.hex;
+    if ('hex' in value && typeof value.hex === 'string' && Object.keys(value).length <= 2) return value.hex;
+    const result: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value)) {
+      result[k] = sanitizeForAbi(v);
+    }
+    return result;
+  }
+  return value;
+}
+
+function cleanFunctionSignature(fnSig: string): string {
+  let clean = fnSig;
+  clean = clean.replace(/\b(memory|calldata|storage|indexed)\b/g, '');
+  clean = clean.replace(/\bpayable\s+/g, '');
+  clean = clean.replace(/\s+\w+\s*(?=[,\)\]])/g, '');
+  clean = clean.replace(/\s+/g, ' ').replace(/\( /g, '(').replace(/ \)/g, ')').replace(/ ,/g, ',');
+  return clean;
+}
+
+function structToArray(value: any): any {
+  if (value === null || value === undefined) return value;
+  if (typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(structToArray);
+  return Object.values(value).map(structToArray);
+}
+
+function tryEncodeCalldata(fnSig: string, inputData: any): string | null {
+  const sanitized = sanitizeForAbi(inputData);
+  const paramValues = Object.values(sanitized);
+
+  console.log(`[encode] fnSig: ${fnSig.slice(0, 120)}...`);
+  console.log(`[encode] input_data top-level keys: ${JSON.stringify(Object.keys(inputData))}`);
+  console.log(`[encode] paramValues count: ${paramValues.length}, types: ${paramValues.map(v => Array.isArray(v) ? 'array' : typeof v).join(', ')}`);
+  if (paramValues.length === 1 && typeof paramValues[0] === 'object' && !Array.isArray(paramValues[0])) {
+    const inner = paramValues[0] as Record<string, any>;
+    console.log(`[encode] Inner struct keys: ${Object.keys(inner).join(', ')}`);
+  }
+
+  const approaches = [
+    { name: 'named-struct', sig: fnSig, vals: paramValues },
+    { name: 'cleaned-sig', sig: cleanFunctionSignature(fnSig), vals: paramValues },
+    { name: 'array-struct', sig: fnSig, vals: paramValues.map(structToArray) },
+    { name: 'cleaned+array', sig: cleanFunctionSignature(fnSig), vals: paramValues.map(structToArray) },
+  ];
+
+  for (const { name, sig, vals } of approaches) {
+    try {
+      const iface = new ethers.Interface([`function ${sig}`]);
+      const fnName = sig.split("(")[0];
+      const encoded = iface.encodeFunctionData(fnName, vals);
+      console.log(`[encode] SUCCESS with ${name} approach (${encoded.slice(0, 20)}...)`);
+      return encoded;
+    } catch (e: any) {
+      console.log(`[encode] ${name} failed: ${e.message?.slice(0, 150)}`);
+    }
+  }
+
+  return null;
+}
+
 export async function registerRoutes(
   httpServer: Server,
   app: Express
@@ -155,13 +221,13 @@ export async function registerRoutes(
 
       const txn = fulfillment?.fulfillment_data?.transaction;
       if (txn && !txn.data && txn.input_data && txn.function) {
-        try {
-          const fnSig = txn.function as string;
-          const iface = new ethers.Interface([`function ${fnSig}`]);
-          const fnName = fnSig.split("(")[0];
-          txn.data = iface.encodeFunctionData(fnName, Object.values(txn.input_data));
-        } catch (e: any) {
-          console.error(`[fulfill] Failed to encode calldata: ${e.message}`);
+        console.log(`[fulfill] No txn.data, attempting encode. fn=${(txn.function as string).slice(0, 80)}, input_data keys=${JSON.stringify(Object.keys(txn.input_data))}`);
+        const encoded = tryEncodeCalldata(txn.function as string, txn.input_data);
+        if (encoded) {
+          txn.data = encoded;
+          console.log(`[fulfill] Encoded calldata successfully (${encoded.slice(0, 20)}...)`);
+        } else {
+          console.log(`[fulfill] Server encoding failed, passing raw input_data to client for encoding`);
         }
       }
 
@@ -228,23 +294,20 @@ export async function registerRoutes(
 
           let encodedData = txn.data;
           if (!encodedData && txn.input_data && txn.function) {
-            try {
-              const fnSig = txn.function as string;
-              const iface = new ethers.Interface([`function ${fnSig}`]);
-              const fnName = fnSig.split("(")[0];
-              encodedData = iface.encodeFunctionData(fnName, Object.values(txn.input_data));
-              console.log(`[batch-fulfill] Encoded calldata for purchase ${purchase.id} using ${fnName} (${encodedData.slice(0, 20)}...)`);
-            } catch (encodeErr: any) {
-              const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): encoding failed - ${encodeErr.message}`;
-              console.error(`[batch-fulfill] ${msg}`);
-              errors.push(msg);
-              continue;
+            console.log(`[batch-fulfill] No txn.data for purchase ${purchase.id}, attempting encode. fn=${(txn.function as string).slice(0, 80)}, input_data keys=${JSON.stringify(Object.keys(txn.input_data))}`);
+            encodedData = tryEncodeCalldata(txn.function as string, txn.input_data);
+            if (encodedData) {
+              console.log(`[batch-fulfill] Encoded calldata for purchase ${purchase.id} (${encodedData.slice(0, 20)}...)`);
+            } else {
+              console.log(`[batch-fulfill] Server encoding failed for purchase ${purchase.id}, passing raw input_data to client`);
             }
           }
 
-          if (encodedData && txn.to) {
-            fulfillment.fulfillment_data.transaction.data = encodedData;
-            console.log(`[batch-fulfill] Got valid fulfillment for purchase ${purchase.id}, target=${txn.to}, value=${txn.value}`);
+          if (txn.to) {
+            if (encodedData) {
+              fulfillment.fulfillment_data.transaction.data = encodedData;
+            }
+            console.log(`[batch-fulfill] Got fulfillment for purchase ${purchase.id}, target=${txn.to}, value=${txn.value}, hasData=${!!encodedData}, hasInputData=${!!txn.input_data}`);
             items.push({
               purchaseId: purchase.id,
               tokenId: purchase.tokenId,
@@ -252,7 +315,7 @@ export async function registerRoutes(
               fulfillment,
             });
           } else {
-            const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): missing encoded data or target. to=${txn.to}, hasData=${!!encodedData}`;
+            const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): missing target address`;
             console.log(`[batch-fulfill] ${msg}`);
             errors.push(msg);
           }
