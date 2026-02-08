@@ -164,7 +164,7 @@ export async function registerRoutes(
   app.post("/api/sweeps/:id/purchases/batch-fulfill", async (req, res) => {
     try {
       const { id } = req.params;
-      const { walletAddress } = req.body;
+      const { walletAddress, contractAddress: clientContractAddress } = req.body;
 
       if (!walletAddress) {
         return res.status(400).json({ message: "Wallet address required" });
@@ -184,6 +184,9 @@ export async function registerRoutes(
         return res.json({ items: [] });
       }
 
+      const escrowAddress = clientContractAddress || process.env.ESCROW_CONTRACT_ADDRESS;
+      const fulfillerAddr = escrowAddress || walletAddress;
+
       const items: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = [];
 
       for (const purchase of purchases) {
@@ -191,7 +194,7 @@ export async function registerRoutes(
           const fulfillment = await getFulfillmentData(
             purchase.orderHash,
             purchase.protocolAddress || "",
-            walletAddress
+            fulfillerAddr
           );
 
           if (fulfillment?.fulfillment_data?.transaction) {
@@ -202,11 +205,10 @@ export async function registerRoutes(
               fulfillment,
             });
           } else {
-            await storage.updatePurchaseStatus(purchase.id, "failed");
+            console.log(`[opensea] Fulfillment missing transaction data for purchase ${purchase.id}, skipping (stays queued)`);
           }
         } catch (err: any) {
-          console.error(`Fulfillment error for purchase ${purchase.id}:`, err.message);
-          await storage.updatePurchaseStatus(purchase.id, "failed");
+          console.error(`[opensea] Fulfillment error for purchase ${purchase.id}: ${err.message}`);
         }
       }
 

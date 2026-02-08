@@ -287,6 +287,7 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
 
       const res = await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/batch-fulfill`, {
         walletAddress: address,
+        contractAddress,
       });
       const data = await res.json();
       const batchItems: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = data?.items || [];

@@ -156,11 +156,15 @@ export async function getFulfillmentData(
 
     if (!res.ok) {
       const text = await res.text();
-      log(`OpenSea fulfillment failed: ${res.status} - ${text}`, "opensea");
+      log(`OpenSea fulfillment failed for order ${orderHash}: ${res.status} - ${text}`, "opensea");
       return null;
     }
 
-    return await res.json();
+    const data = await res.json();
+    if (!data?.fulfillment_data?.transaction) {
+      log(`OpenSea fulfillment response missing transaction data for order ${orderHash}: ${JSON.stringify(data).slice(0, 500)}`, "opensea");
+    }
+    return data;
   } catch (err: any) {
     log(`OpenSea fulfillment error: ${err.message}`, "opensea");
     return null;
