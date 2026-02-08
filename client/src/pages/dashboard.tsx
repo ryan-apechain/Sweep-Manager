@@ -7,6 +7,7 @@ import { Plus, Shield, Wallet } from "lucide-react";
 import SweepCard from "@/components/sweep-card";
 import StatsOverview from "@/components/stats-overview";
 import EmptyState from "@/components/empty-state";
+import DeployContract from "@/components/deploy-contract";
 import type { Sweep } from "@shared/schema";
 
 function LoadingSkeleton() {
@@ -79,21 +80,26 @@ export default function Dashboard() {
         <WalletPrompt />
       ) : isLoading ? (
         <LoadingSkeleton />
-      ) : !sweeps || sweeps.length === 0 ? (
-        <EmptyState />
       ) : (
         <>
-          <StatsOverview sweeps={sweeps} />
-          <div>
-            <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-3" data-testid="text-sweeps-heading">
-              Your Sweeps ({sweeps.length})
-            </h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {sweeps.map((sweep) => (
-                <SweepCard key={sweep.id} sweep={sweep} />
-              ))}
-            </div>
-          </div>
+          <DeployContract />
+          {!sweeps || sweeps.length === 0 ? (
+            <EmptyState />
+          ) : (
+            <>
+              <StatsOverview sweeps={sweeps} />
+              <div>
+                <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-3" data-testid="text-sweeps-heading">
+                  Your Sweeps ({sweeps.length})
+                </h2>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {sweeps.map((sweep) => (
+                    <SweepCard key={sweep.id} sweep={sweep} />
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
         </>
       )}
     </div>

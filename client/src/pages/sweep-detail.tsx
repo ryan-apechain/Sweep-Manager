@@ -1,6 +1,7 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useRoute, Link } from "wouter";
 import { useAccount } from "wagmi";
+import { formatEther } from "viem";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -9,6 +10,13 @@ import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import {
+  useDeposit,
+  useWithdraw,
+  useCancelEscrow,
+  useEscrowBalance,
+  getStoredContractAddress,
+} from "@/lib/useEscrow";
 import {
   ArrowLeft,
   Coins,
@@ -25,9 +33,13 @@ import {
   CalendarClock,
   Wallet,
   CheckCircle2,
+  AlertCircle,
+  Loader2,
+  ArrowDownToLine,
 } from "lucide-react";
 import type { Sweep } from "@shared/schema";
 import { format, formatDistanceToNow } from "date-fns";
+import { useEffect, useState } from "react";
 
 function getStatusColor(status: string) {
   switch (status) {
@@ -67,16 +79,97 @@ function formatInterval(minutes: number) {
   return `Every ${minutes / 1440} days`;
 }
 
+function TxStatusBanner({ isPending, isConfirming, hash, error, onReset, label }: {
+  isPending: boolean;
+  isConfirming: boolean;
+  hash?: string;
+  error: Error | null;
+  onReset: () => void;
+  label: string;
+}) {
+  if (!isPending && !isConfirming && !error) return null;
+
+  return (
+    <Card className="border-primary/30">
+      <CardContent className="p-4">
+        {isPending && (
+          <div className="flex items-center gap-3">
+            <Loader2 className="w-5 h-5 text-primary animate-spin" />
+            <div>
+              <p className="text-sm font-medium text-foreground">Confirm in your wallet</p>
+              <p className="text-xs text-muted-foreground">Please approve the {label} transaction in your wallet</p>
+            </div>
+          </div>
+        )}
+        {isConfirming && hash && (
+          <div className="flex items-center gap-3">
+            <Loader2 className="w-5 h-5 text-primary animate-spin" />
+            <div>
+              <p className="text-sm font-medium text-foreground">Transaction submitted</p>
+              <div className="flex items-center gap-1">
+                <p className="text-xs text-muted-foreground font-mono">{hash.slice(0, 14)}...{hash.slice(-8)}</p>
+                <a
+                  href={`https://apescan.io/tx/${hash}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-primary"
+                  data-testid="link-pending-tx"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+              <p className="text-xs text-muted-foreground mt-0.5">Waiting for confirmation on ApeChain...</p>
+            </div>
+          </div>
+        )}
+        {error && (
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-destructive flex-shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-medium text-destructive">Transaction failed</p>
+              <p className="text-xs text-muted-foreground break-words">{error.message.slice(0, 200)}</p>
+              <Button variant="ghost" size="sm" onClick={onReset} className="mt-2 gap-1.5" data-testid="button-try-again">
+                Try again
+              </Button>
+            </div>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function SweepDetail() {
   const [match, params] = useRoute("/sweep/:id");
-  const { address } = useAccount();
+  const { address, isConnected } = useAccount();
   const { toast } = useToast();
-  const id = params?.id;
+  const id = params?.id || "";
+
+  const [contractAddress, setContractAddress] = useState<`0x${string}` | null>(null);
+
+  const { data: serverContract } = useQuery<{ contractAddress: string | null }>({
+    queryKey: ["/api/contract-address"],
+  });
+
+  useEffect(() => {
+    const stored = getStoredContractAddress();
+    if (serverContract?.contractAddress) {
+      setContractAddress(serverContract.contractAddress as `0x${string}`);
+    } else if (stored) {
+      setContractAddress(stored);
+    }
+  }, [serverContract]);
 
   const { data: sweep, isLoading } = useQuery<Sweep>({
     queryKey: ["/api/sweeps/detail", id],
     enabled: !!id,
   });
+
+  const sweepWallet = sweep?.walletAddress;
+  const depositHook = useDeposit(contractAddress, id, address);
+  const withdrawHook = useWithdraw(contractAddress, id, address);
+  const cancelHook = useCancelEscrow(contractAddress, id, address);
+  const { balance: escrowBalance, refetch: refetchBalance } = useEscrowBalance(contractAddress, id, sweepWallet);
 
   const updateStatusMutation = useMutation({
     mutationFn: async (newStatus: string) => {
@@ -85,6 +178,7 @@ export default function SweepDetail() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/sweeps"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/sweeps/detail", id] });
       toast({ title: "Sweep updated" });
     },
     onError: (error: Error) => {
@@ -92,21 +186,45 @@ export default function SweepDetail() {
     },
   });
 
-  const depositMutation = useMutation({
-    mutationFn: async () => {
-      const res = await apiRequest("POST", `/api/sweeps/${id}/deposit`, {
-        txHash: `0x${Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`,
-      });
+  const recordDepositMutation = useMutation({
+    mutationFn: async (txHash: string) => {
+      const res = await apiRequest("POST", `/api/sweeps/${id}/deposit`, { txHash });
       return res.json();
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/sweeps"] });
-      toast({ title: "Deposit recorded", description: "Your sweep is now ready to be activated." });
-    },
-    onError: (error: Error) => {
-      toast({ title: "Error", description: error.message, variant: "destructive" });
+      queryClient.invalidateQueries({ queryKey: ["/api/sweeps/detail", id] });
+      refetchBalance();
     },
   });
+
+  useEffect(() => {
+    if (depositHook.isSuccess && depositHook.hash) {
+      recordDepositMutation.mutate(depositHook.hash);
+      toast({
+        title: "Deposit confirmed",
+        description: "Your APE has been deposited into escrow. The sweep is now ready to activate.",
+      });
+      depositHook.reset();
+    }
+  }, [depositHook.isSuccess]);
+
+  useEffect(() => {
+    if (withdrawHook.isSuccess && withdrawHook.hash) {
+      refetchBalance();
+      toast({ title: "Withdrawal confirmed", description: "Your funds have been withdrawn from escrow." });
+      withdrawHook.reset();
+    }
+  }, [withdrawHook.isSuccess]);
+
+  useEffect(() => {
+    if (cancelHook.isSuccess && cancelHook.hash) {
+      updateStatusMutation.mutate("cancelled");
+      refetchBalance();
+      toast({ title: "Sweep cancelled", description: "Your remaining funds have been refunded from escrow." });
+      cancelHook.reset();
+    }
+  }, [cancelHook.isSuccess]);
 
   const copyAddress = (addr: string) => {
     navigator.clipboard.writeText(addr);
@@ -129,7 +247,7 @@ export default function SweepDetail() {
         <h2 className="text-xl font-bold text-foreground mb-2">Sweep not found</h2>
         <p className="text-muted-foreground text-sm mb-4">This sweep may have been removed or doesn't exist.</p>
         <Link href="/">
-          <Button variant="outline" className="gap-2">
+          <Button variant="outline" className="gap-2" data-testid="button-back-not-found">
             <ArrowLeft className="w-4 h-4" />
             Back to Dashboard
           </Button>
@@ -142,11 +260,16 @@ export default function SweepDetail() {
   const spent = parseFloat(sweep.amountSpent);
   const progress = budget > 0 ? (spent / budget) * 100 : 0;
   const remaining = budget - spent;
-  const canDeposit = sweep.status === "pending";
+  const isOwner = isConnected && address?.toLowerCase() === sweep.walletAddress.toLowerCase();
+  const canDeposit = sweep.status === "pending" && isOwner;
   const canActivate = sweep.status === "deposited";
   const canPause = sweep.status === "active";
   const canResume = sweep.status === "paused";
-  const canCancel = ["pending", "deposited", "active", "paused"].includes(sweep.status);
+  const canCancel = ["pending", "deposited", "active", "paused"].includes(sweep.status) && isOwner;
+  const canWithdraw = ["deposited", "completed", "cancelled"].includes(sweep.status) && isOwner;
+  const hasContract = !!contractAddress;
+  const hasEscrowBalance = escrowBalance !== undefined && escrowBalance > BigInt(0);
+  const anyTxPending = depositHook.isPending || depositHook.isConfirming || withdrawHook.isPending || withdrawHook.isConfirming || cancelHook.isPending || cancelHook.isConfirming;
 
   return (
     <div className="max-w-2xl mx-auto pt-8 space-y-5">
@@ -191,6 +314,31 @@ export default function SweepDetail() {
         </div>
       </div>
 
+      <TxStatusBanner
+        isPending={depositHook.isPending}
+        isConfirming={depositHook.isConfirming}
+        hash={depositHook.hash}
+        error={depositHook.error}
+        onReset={depositHook.reset}
+        label="deposit"
+      />
+      <TxStatusBanner
+        isPending={withdrawHook.isPending}
+        isConfirming={withdrawHook.isConfirming}
+        hash={withdrawHook.hash}
+        error={withdrawHook.error}
+        onReset={withdrawHook.reset}
+        label="withdrawal"
+      />
+      <TxStatusBanner
+        isPending={cancelHook.isPending}
+        isConfirming={cancelHook.isConfirming}
+        hash={cancelHook.hash}
+        error={cancelHook.error}
+        onReset={cancelHook.reset}
+        label="cancellation"
+      />
+
       <Card className={sweep.status === "active" ? "glow-blue" : ""}>
         <CardContent className="p-5 space-y-1">
           <div className="flex items-center gap-2 text-sm font-semibold text-foreground mb-3">
@@ -226,6 +374,15 @@ export default function SweepDetail() {
               </div>
             )}
           </div>
+
+          {hasContract && hasEscrowBalance && (
+            <div className="flex items-center gap-1.5 pt-2 text-sm">
+              <Shield className="w-3.5 h-3.5 text-emerald-400" />
+              <span className="text-emerald-400 font-medium" data-testid="text-escrow-balance">
+                {parseFloat(formatEther(escrowBalance)).toLocaleString(undefined, { maximumFractionDigits: 4 })} APE in escrow
+              </span>
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -278,27 +435,39 @@ export default function SweepDetail() {
             Actions
           </div>
 
+          {!hasContract && canDeposit && (
+            <div className="flex items-start gap-3 p-3 rounded-md bg-amber-500/10 border border-amber-500/20 mb-4">
+              <AlertCircle className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
+              <div>
+                <p className="text-sm text-amber-400 font-medium">Escrow contract not deployed</p>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Deploy the escrow contract first from the Dashboard settings to enable on-chain deposits.
+                </p>
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-wrap gap-3">
-            {canDeposit && (
+            {canDeposit && hasContract && (
               <Button
-                onClick={() => depositMutation.mutate()}
-                disabled={depositMutation.isPending}
+                onClick={() => depositHook.deposit(sweep.totalBudget)}
+                disabled={anyTxPending}
                 className="gap-2"
                 data-testid="button-deposit"
               >
-                {depositMutation.isPending ? (
-                  <div className="w-4 h-4 border-2 border-primary-foreground/30 border-t-primary-foreground rounded-full animate-spin" />
+                {depositHook.isPending || depositHook.isConfirming ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
                   <Coins className="w-4 h-4" />
                 )}
-                {depositMutation.isPending ? "Depositing..." : "Deposit Funds"}
+                {depositHook.isPending ? "Confirm in wallet..." : depositHook.isConfirming ? "Confirming..." : `Deposit ${budget} APE`}
               </Button>
             )}
 
             {canActivate && (
               <Button
                 onClick={() => updateStatusMutation.mutate("active")}
-                disabled={updateStatusMutation.isPending}
+                disabled={updateStatusMutation.isPending || anyTxPending}
                 className="gap-2"
                 data-testid="button-activate"
               >
@@ -311,7 +480,7 @@ export default function SweepDetail() {
               <Button
                 variant="secondary"
                 onClick={() => updateStatusMutation.mutate("paused")}
-                disabled={updateStatusMutation.isPending}
+                disabled={updateStatusMutation.isPending || anyTxPending}
                 className="gap-2"
                 data-testid="button-pause"
               >
@@ -323,7 +492,7 @@ export default function SweepDetail() {
             {canResume && (
               <Button
                 onClick={() => updateStatusMutation.mutate("active")}
-                disabled={updateStatusMutation.isPending}
+                disabled={updateStatusMutation.isPending || anyTxPending}
                 className="gap-2"
                 data-testid="button-resume"
               >
@@ -332,23 +501,59 @@ export default function SweepDetail() {
               </Button>
             )}
 
-            {canCancel && (
+            {canWithdraw && hasContract && hasEscrowBalance && (
               <Button
-                variant="outline"
-                onClick={() => updateStatusMutation.mutate("cancelled")}
-                disabled={updateStatusMutation.isPending}
-                className="gap-2 text-destructive"
-                data-testid="button-cancel-sweep"
+                variant="secondary"
+                onClick={() => withdrawHook.withdraw()}
+                disabled={anyTxPending}
+                className="gap-2"
+                data-testid="button-withdraw"
               >
-                <XCircle className="w-4 h-4" />
-                Cancel Sweep
+                {withdrawHook.isPending || withdrawHook.isConfirming ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <ArrowDownToLine className="w-4 h-4" />
+                )}
+                {withdrawHook.isPending ? "Confirm..." : "Withdraw Funds"}
               </Button>
+            )}
+
+            {canCancel && (
+              <>
+                {hasContract && hasEscrowBalance ? (
+                  <Button
+                    variant="outline"
+                    onClick={() => cancelHook.cancel()}
+                    disabled={anyTxPending}
+                    className="gap-2 text-destructive"
+                    data-testid="button-cancel-sweep"
+                  >
+                    {cancelHook.isPending || cancelHook.isConfirming ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <XCircle className="w-4 h-4" />
+                    )}
+                    {cancelHook.isPending ? "Confirm..." : "Cancel & Refund"}
+                  </Button>
+                ) : (
+                  <Button
+                    variant="outline"
+                    onClick={() => updateStatusMutation.mutate("cancelled")}
+                    disabled={updateStatusMutation.isPending || anyTxPending}
+                    className="gap-2 text-destructive"
+                    data-testid="button-cancel-sweep"
+                  >
+                    <XCircle className="w-4 h-4" />
+                    Cancel Sweep
+                  </Button>
+                )}
+              </>
             )}
           </div>
 
-          {canDeposit && (
+          {canDeposit && hasContract && (
             <p className="text-xs text-muted-foreground mt-3">
-              Depositing funds will send your APE to the escrow contract. You can withdraw unspent funds if you cancel the sweep.
+              Depositing will send {budget} APE from your wallet to the escrow smart contract on ApeChain. You can withdraw unspent funds anytime.
             </p>
           )}
         </CardContent>

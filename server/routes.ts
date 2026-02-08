@@ -89,5 +89,25 @@ export async function registerRoutes(
     }
   });
 
+  let contractAddress: string | null = process.env.ESCROW_CONTRACT_ADDRESS || null;
+  let contractAddressLocked = !!contractAddress;
+
+  app.get("/api/contract-address", (_req, res) => {
+    res.json({ contractAddress, locked: contractAddressLocked });
+  });
+
+  app.post("/api/contract-address", (req, res) => {
+    if (contractAddressLocked) {
+      return res.status(403).json({ message: "Contract address is permanently set and cannot be changed." });
+    }
+    const { address } = req.body;
+    if (!address || !/^0x[a-fA-F0-9]{40}$/.test(address)) {
+      return res.status(400).json({ message: "Invalid contract address" });
+    }
+    contractAddress = address;
+    contractAddressLocked = true;
+    res.json({ contractAddress, locked: true });
+  });
+
   return httpServer;
 }
