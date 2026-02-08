@@ -43,9 +43,12 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 ## Purchase Flow
 1. Engine finds eligible listings → queues as `sweep_purchases` (status: queued)
 2. User sees pending purchases on sweep detail page
-3. User clicks "Buy" → server fetches fulfillment data from OpenSea
-4. Client signs Seaport transaction via wallet
-5. On confirmation, server updates sweep progress (items acquired, amount spent)
+3. Two execution modes:
+   - **Execute All**: User clicks once, client batch-fetches fulfillment data from server, then sequentially sends each transaction (auto-advancing through the queue)
+   - **Auto-Buy**: Toggle on the sweep detail page. When enabled, client auto-executes any new queued purchases as the engine finds them (polling every 5s)
+4. For each purchase: server gets OpenSea fulfillment data → client signs Seaport transaction → waits for confirmation → server records result
+5. Execution can be stopped mid-batch via Stop button; wallet rejection stops the entire batch
+6. On confirmation, server updates sweep progress (items acquired, amount spent)
 
 ## Smart Contract
 - **SweepEscrow.sol**: Holds APE deposits per sweep, tracks owner/balance/totalDeposited/active
@@ -62,6 +65,7 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 - `GET /api/sweeps/:id/activity` - Get sweep activity logs
 - `GET /api/sweeps/:id/purchases` - Get queued purchases
 - `POST /api/sweeps/:id/purchases/:purchaseId/fulfill` - Get OpenSea fulfillment data
+- `POST /api/sweeps/:id/purchases/batch-fulfill` - Batch-fetch fulfillment data for all queued purchases
 - `POST /api/sweeps/:id/purchases/:purchaseId/complete` - Record purchase result
 - `GET /api/contract-address` - Get deployed escrow contract address
 - `POST /api/contract-address` - Set contract address (one-time, immutable)

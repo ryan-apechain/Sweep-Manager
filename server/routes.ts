@@ -161,6 +161,62 @@ export async function registerRoutes(
     }
   });
 
+  app.post("/api/sweeps/:id/purchases/batch-fulfill", async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { walletAddress } = req.body;
+
+      if (!walletAddress) {
+        return res.status(400).json({ message: "Wallet address required" });
+      }
+
+      const sweep = await storage.getSweep(id);
+      if (!sweep) {
+        return res.status(404).json({ message: "Sweep not found" });
+      }
+
+      if (sweep.walletAddress.toLowerCase() !== walletAddress.toLowerCase()) {
+        return res.status(403).json({ message: "Not authorized" });
+      }
+
+      const purchases = await storage.getQueuedPurchases(id);
+      if (purchases.length === 0) {
+        return res.json({ items: [] });
+      }
+
+      const items: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = [];
+
+      for (const purchase of purchases) {
+        try {
+          const fulfillment = await getFulfillmentData(
+            purchase.orderHash,
+            purchase.protocolAddress || "",
+            walletAddress
+          );
+
+          if (fulfillment?.fulfillment_data?.transaction) {
+            items.push({
+              purchaseId: purchase.id,
+              tokenId: purchase.tokenId,
+              price: purchase.price,
+              fulfillment,
+            });
+          } else {
+            await storage.updatePurchaseStatus(purchase.id, "failed");
+          }
+        } catch (err: any) {
+          console.error(`Fulfillment error for purchase ${purchase.id}:`, err.message);
+          await storage.updatePurchaseStatus(purchase.id, "failed");
+        }
+      }
+
+      res.json({ items });
+    } catch (error) {
+      console.error("Error in batch fulfillment:", error);
+      res.status(500).json({ message: "Failed to process batch fulfillment" });
+    }
+  });
+
   app.post("/api/sweeps/:id/purchases/:purchaseId/complete", async (req, res) => {
     try {
       const { id, purchaseId } = req.params;

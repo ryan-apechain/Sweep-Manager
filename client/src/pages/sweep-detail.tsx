@@ -1,12 +1,14 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useRoute, Link } from "wouter";
 import { useAccount, useSendTransaction, useWaitForTransactionReceipt } from "wagmi";
+import { waitForTransactionReceipt } from "@wagmi/core";
 import { formatEther } from "viem";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import {
@@ -16,6 +18,7 @@ import {
   useEscrowBalance,
   getStoredContractAddress,
 } from "@/lib/useEscrow";
+import { wagmiConfig } from "@/lib/wagmi";
 import {
   ArrowLeft,
   Coins,
@@ -39,10 +42,12 @@ import {
   ShoppingCart,
   Search,
   Zap,
+  Bot,
+  SkipForward,
 } from "lucide-react";
 import type { Sweep, SweepActivityLog, SweepPurchase } from "@shared/schema";
 import { format, formatDistanceToNow } from "date-fns";
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 
 function getStatusColor(status: string) {
   switch (status) {
@@ -237,10 +242,25 @@ function SweepActivitySection({ sweepId }: { sweepId: string }) {
   );
 }
 
+type ExecutionStatus = "idle" | "fetching" | "executing" | "confirming" | "stopping";
+interface ExecutionProgress {
+  total: number;
+  completed: number;
+  failed: number;
+  currentTokenId: string;
+  status: ExecutionStatus;
+}
+
 function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Sweep }) {
   const { address } = useAccount();
   const { toast } = useToast();
-  const [executingId, setExecutingId] = useState<string | null>(null);
+  const { sendTransactionAsync } = useSendTransaction();
+
+  const [progress, setProgress] = useState<ExecutionProgress | null>(null);
+  const [autoBuyEnabled, setAutoBuyEnabled] = useState(false);
+  const autoBuyRef = useRef(false);
+  const isExecutingRef = useRef(false);
+  const stopRequestedRef = useRef(false);
 
   const { data: purchases, isLoading } = useQuery<SweepPurchase[]>({
     queryKey: ["/api/sweeps", sweepId, "purchases"],
@@ -249,92 +269,132 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
       if (!res.ok) throw new Error("Failed to fetch purchases");
       return res.json();
     },
-    refetchInterval: 10000,
+    refetchInterval: autoBuyEnabled ? 5000 : 10000,
   });
 
-  const { sendTransaction, data: txHash, isPending: isSending } = useSendTransaction();
-  const { data: txReceipt, isLoading: isConfirming } = useWaitForTransactionReceipt({ hash: txHash });
+  const invalidateAll = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["/api/sweeps/detail", sweepId] });
+    queryClient.invalidateQueries({ queryKey: ["/api/sweeps", sweepId, "purchases"] });
+    queryClient.invalidateQueries({ queryKey: ["/api/sweeps", sweepId, "activity"] });
+  }, [sweepId]);
 
-  const fulfillMutation = useMutation({
-    mutationFn: async (purchaseId: string) => {
-      const res = await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/${purchaseId}/fulfill`, {
-        walletAddress: address,
-      });
-      return res.json();
-    },
-  });
-
-  const completeMutation = useMutation({
-    mutationFn: async ({ purchaseId, txHash, status }: { purchaseId: string; txHash?: string; status: string }) => {
-      const res = await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/${purchaseId}/complete`, {
+  const completePurchase = useCallback(async (purchaseId: string, txHash: string | undefined, status: string) => {
+    try {
+      await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/${purchaseId}/complete`, {
         txHash,
         status,
         walletAddress: address,
       });
-      return res.json();
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["/api/sweeps/detail", sweepId] });
-      queryClient.invalidateQueries({ queryKey: ["/api/sweeps", sweepId, "purchases"] });
-      queryClient.invalidateQueries({ queryKey: ["/api/sweeps", sweepId, "activity"] });
-    },
-  });
+    } catch (err) {
+      console.error("Failed to record purchase completion:", err);
+    }
+  }, [sweepId, address]);
 
-  const executePurchase = useCallback(async (purchase: SweepPurchase) => {
-    if (!address) return;
-    setExecutingId(purchase.id);
+  const executeBatch = useCallback(async (items?: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }>) => {
+    if (!address || isExecutingRef.current) return;
+    isExecutingRef.current = true;
+    stopRequestedRef.current = false;
 
     try {
-      const result = await fulfillMutation.mutateAsync(purchase.id);
-      const fulfillment = result.fulfillment;
+      let batchItems = items;
+      if (!batchItems) {
+        setProgress({ total: 0, completed: 0, failed: 0, currentTokenId: "", status: "fetching" });
+        const res = await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/batch-fulfill`, {
+          walletAddress: address,
+        });
+        const data = await res.json();
+        batchItems = data.items;
+      }
 
-      if (!fulfillment?.fulfillment_data?.transaction) {
-        toast({ title: "Error", description: "Could not get transaction data from OpenSea", variant: "destructive" });
-        setExecutingId(null);
+      if (!batchItems || batchItems.length === 0) {
+        toast({ title: "No purchases to execute", description: "All queued items have been processed or none are available." });
+        setProgress(null);
+        isExecutingRef.current = false;
         return;
       }
 
-      const txData = fulfillment.fulfillment_data.transaction;
+      setProgress({ total: batchItems.length, completed: 0, failed: 0, currentTokenId: batchItems[0].tokenId, status: "executing" });
 
-      sendTransaction(
-        {
-          to: txData.to as `0x${string}`,
-          data: txData.data as `0x${string}`,
-          value: txData.value ? BigInt(txData.value) : BigInt(0),
-        },
-        {
-          onError: (err: Error) => {
-            toast({ title: "Transaction rejected", description: err.message.slice(0, 150), variant: "destructive" });
-            completeMutation.mutate({ purchaseId: purchase.id, status: "failed" });
-            setExecutingId(null);
-          },
+      let completed = 0;
+      let failed = 0;
+
+      for (const item of batchItems) {
+        if (stopRequestedRef.current) {
+          setProgress(prev => prev ? { ...prev, status: "stopping" } : null);
+          break;
         }
-      );
+
+        const txData = item.fulfillment.fulfillment_data.transaction;
+
+        setProgress(prev => prev ? { ...prev, currentTokenId: item.tokenId, status: "executing" } : null);
+
+        try {
+          const hash = await sendTransactionAsync({
+            to: txData.to as `0x${string}`,
+            data: txData.data as `0x${string}`,
+            value: txData.value ? BigInt(txData.value) : BigInt(0),
+          });
+
+          setProgress(prev => prev ? { ...prev, status: "confirming" } : null);
+
+          const receipt = await waitForTransactionReceipt(wagmiConfig, { hash, confirmations: 1 });
+
+          if (receipt.status === "success") {
+            await completePurchase(item.purchaseId, receipt.transactionHash, "confirmed");
+            completed++;
+          } else {
+            await completePurchase(item.purchaseId, receipt.transactionHash, "failed");
+            failed++;
+          }
+
+          setProgress(prev => prev ? { ...prev, completed, failed } : null);
+          invalidateAll();
+        } catch (err: any) {
+          await completePurchase(item.purchaseId, undefined, "failed");
+          failed++;
+          setProgress(prev => prev ? { ...prev, failed } : null);
+          invalidateAll();
+
+          if (err?.message?.includes("User rejected") || err?.message?.includes("denied")) {
+            toast({ title: "Execution stopped", description: "Transaction was rejected. Stopping remaining purchases.", variant: "destructive" });
+            break;
+          }
+        }
+      }
+
+      toast({
+        title: "Batch execution complete",
+        description: `${completed} purchased, ${failed} failed out of ${batchItems.length} items.`,
+        variant: failed > 0 && completed === 0 ? "destructive" : "default",
+      });
+
+      setProgress(null);
     } catch (err: any) {
-      toast({ title: "Purchase failed", description: err.message, variant: "destructive" });
-      setExecutingId(null);
+      toast({ title: "Batch execution error", description: err.message, variant: "destructive" });
+      setProgress(null);
+    } finally {
+      isExecutingRef.current = false;
+      stopRequestedRef.current = false;
+      invalidateAll();
     }
-  }, [address, fulfillMutation, sendTransaction, toast, completeMutation]);
+  }, [address, sweepId, sendTransactionAsync, completePurchase, invalidateAll, toast]);
+
+  const stopExecution = useCallback(() => {
+    stopRequestedRef.current = true;
+    setProgress(prev => prev ? { ...prev, status: "stopping" } : null);
+  }, []);
 
   useEffect(() => {
-    if (txReceipt && executingId) {
-      completeMutation.mutate({
-        purchaseId: executingId,
-        txHash: txReceipt.transactionHash,
-        status: txReceipt.status === "success" ? "confirmed" : "failed",
-      });
-      toast({
-        title: txReceipt.status === "success" ? "NFT Purchased" : "Purchase Failed",
-        description: txReceipt.status === "success"
-          ? "Successfully acquired an NFT from this collection!"
-          : "The purchase transaction failed on-chain.",
-        variant: txReceipt.status === "success" ? "default" : "destructive",
-      });
-      setExecutingId(null);
-    }
-  }, [txReceipt]);
+    autoBuyRef.current = autoBuyEnabled;
+  }, [autoBuyEnabled]);
+
+  useEffect(() => {
+    if (!autoBuyRef.current || !purchases || purchases.length === 0 || isExecutingRef.current || !address) return;
+    executeBatch();
+  }, [purchases, address, executeBatch]);
 
   const isOwner = address?.toLowerCase() === sweep.walletAddress.toLowerCase();
+  const isRunning = !!progress;
 
   if (isLoading) {
     return (
@@ -346,71 +406,132 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
     );
   }
 
-  if (!purchases || purchases.length === 0) return null;
+  const hasPurchases = purchases && purchases.length > 0;
+  const totalCost = purchases?.reduce((sum, p) => sum + parseFloat(p.price), 0) || 0;
+
+  if (!hasPurchases && !autoBuyEnabled) return null;
 
   return (
     <Card className="border-blue-500/20">
       <CardContent className="p-5">
-        <div className="flex items-center justify-between gap-2 mb-4">
+        <div className="flex items-center justify-between gap-2 mb-4 flex-wrap">
           <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
             <ShoppingCart className="w-4 h-4 text-blue-400" />
-            Pending Purchases ({purchases.length})
+            {hasPurchases ? `Pending Purchases (${purchases.length})` : "Purchase Queue"}
           </div>
-          {purchases.length > 0 && isOwner && (
-            <Badge variant="outline" className="no-default-hover-elevate no-default-active-elevate bg-blue-500/10 text-blue-400 border-blue-500/20 text-xs">
-              Awaiting execution
-            </Badge>
+
+          {isOwner && (
+            <div className="flex items-center gap-3 flex-wrap">
+              <div className="flex items-center gap-2">
+                <Bot className="w-3.5 h-3.5 text-muted-foreground" />
+                <span className="text-xs text-muted-foreground">Auto-Buy</span>
+                <Switch
+                  checked={autoBuyEnabled}
+                  onCheckedChange={setAutoBuyEnabled}
+                  disabled={isRunning}
+                  data-testid="switch-auto-buy"
+                />
+              </div>
+            </div>
           )}
         </div>
 
-        <div className="space-y-3">
-          {purchases.map((purchase) => {
-            const isExecuting = executingId === purchase.id;
-            const price = parseFloat(purchase.price);
-            return (
-              <div
-                key={purchase.id}
-                className="flex items-center justify-between gap-3 p-3 rounded-md bg-muted/30"
-                data-testid={`purchase-item-${purchase.id}`}
-              >
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-foreground">
-                    Token #{purchase.tokenId}
-                  </p>
-                  <p className="text-xs text-muted-foreground mt-0.5">
-                    {price.toFixed(4)} APE
-                  </p>
-                </div>
+        {autoBuyEnabled && !hasPurchases && !isRunning && (
+          <div className="flex items-center gap-2 p-3 rounded-md bg-emerald-500/10 border border-emerald-500/20 mb-3">
+            <Bot className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+            <p className="text-xs text-emerald-400">
+              Auto-Buy is active. Purchases will be executed automatically as the sweep engine finds eligible listings.
+            </p>
+          </div>
+        )}
 
-                {isOwner && (
-                  <Button
-                    size="sm"
-                    onClick={() => executePurchase(purchase)}
-                    disabled={isExecuting || isSending || isConfirming || !!executingId}
-                    className="gap-1.5"
-                    data-testid={`button-buy-${purchase.id}`}
-                  >
-                    {isExecuting ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        {isConfirming ? "Confirming..." : isSending ? "Sign..." : "Loading..."}
-                      </>
-                    ) : (
-                      <>
-                        <Zap className="w-3.5 h-3.5" />
-                        Buy
-                      </>
-                    )}
-                  </Button>
+        {progress && (
+          <div className="mb-4 p-3 rounded-md bg-primary/5 border border-primary/20">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="flex items-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-primary" />
+                <span className="text-sm font-medium text-foreground">
+                  {progress.status === "fetching" ? "Preparing transactions..." :
+                   progress.status === "confirming" ? `Confirming Token #${progress.currentTokenId}...` :
+                   progress.status === "stopping" ? "Stopping after current transaction..." :
+                   `Executing Token #${progress.currentTokenId}...`}
+                </span>
+              </div>
+              <span className="text-xs text-muted-foreground">
+                {progress.completed + progress.failed}/{progress.total}
+              </span>
+            </div>
+            <Progress value={progress.total > 0 ? ((progress.completed + progress.failed) / progress.total) * 100 : 0} className="h-1.5" />
+            <div className="flex items-center justify-between gap-2 mt-2">
+              <div className="flex items-center gap-3 text-xs">
+                {progress.completed > 0 && (
+                  <span className="text-emerald-400">{progress.completed} bought</span>
+                )}
+                {progress.failed > 0 && (
+                  <span className="text-red-400">{progress.failed} failed</span>
                 )}
               </div>
-            );
-          })}
-        </div>
+              {progress.status !== "stopping" && progress.status !== "fetching" && (
+                <Button size="sm" variant="ghost" onClick={stopExecution} className="gap-1 h-7 text-xs" data-testid="button-stop-execution">
+                  <XCircle className="w-3 h-3" />
+                  Stop
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
 
-        {isOwner && (
+        {hasPurchases && (
+          <>
+            <div className="space-y-2">
+              {purchases.map((purchase) => {
+                const price = parseFloat(purchase.price);
+                const isCurrent = progress?.currentTokenId === purchase.tokenId;
+                return (
+                  <div
+                    key={purchase.id}
+                    className={`flex items-center justify-between gap-3 p-3 rounded-md ${isCurrent ? "bg-primary/10 border border-primary/20" : "bg-muted/30"}`}
+                    data-testid={`purchase-item-${purchase.id}`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {isCurrent && <Loader2 className="w-3.5 h-3.5 animate-spin text-primary flex-shrink-0" />}
+                      <div>
+                        <p className="text-sm font-medium text-foreground">Token #{purchase.tokenId}</p>
+                        <p className="text-xs text-muted-foreground mt-0.5">{price.toFixed(4)} APE</p>
+                      </div>
+                    </div>
+                    {isCurrent && (
+                      <Badge variant="outline" className="no-default-hover-elevate no-default-active-elevate text-xs bg-primary/10 text-primary border-primary/20">
+                        {progress?.status === "confirming" ? "Confirming" : "Signing"}
+                      </Badge>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {isOwner && !isRunning && (
+              <div className="mt-4 flex items-center justify-between gap-3 flex-wrap">
+                <p className="text-xs text-muted-foreground">
+                  Total: {totalCost.toFixed(4)} APE for {purchases.length} items
+                </p>
+                <Button
+                  onClick={() => executeBatch()}
+                  disabled={isRunning}
+                  className="gap-1.5"
+                  data-testid="button-execute-all"
+                >
+                  <Zap className="w-4 h-4" />
+                  Execute All ({purchases.length})
+                </Button>
+              </div>
+            )}
+          </>
+        )}
+
+        {isOwner && !autoBuyEnabled && !isRunning && (
           <p className="text-xs text-muted-foreground mt-3">
-            Each purchase requires a wallet signature. The sweep engine finds eligible listings and queues them here for your approval.
+            Click "Execute All" to buy all queued items in sequence, or enable Auto-Buy to purchase automatically as listings are found.
           </p>
         )}
       </CardContent>
