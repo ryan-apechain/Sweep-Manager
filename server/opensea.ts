@@ -1,7 +1,7 @@
 import { log } from "./index";
 
 const OPENSEA_API_BASE = "https://api.opensea.io/api/v2";
-const APECHAIN = "apechain";
+const APECHAIN = "ape_chain";
 
 interface OpenSeaListing {
   order_hash: string;
