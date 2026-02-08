@@ -6,6 +6,7 @@ import { z } from "zod";
 import { seedDatabase } from "./seed";
 import { startSweepEngine } from "./sweep-engine";
 import { getFulfillmentData } from "./opensea";
+import { ethers } from "ethers";
 
 export async function registerRoutes(
   httpServer: Server,
@@ -152,6 +153,18 @@ export async function registerRoutes(
         return res.status(502).json({ message: "Failed to get fulfillment data from OpenSea" });
       }
 
+      const txn = fulfillment?.fulfillment_data?.transaction;
+      if (txn && !txn.data && txn.input_data && txn.function) {
+        try {
+          const fnSig = txn.function as string;
+          const iface = new ethers.Interface([`function ${fnSig}`]);
+          const fnName = fnSig.split("(")[0];
+          txn.data = iface.encodeFunctionData(fnName, Object.values(txn.input_data));
+        } catch (e: any) {
+          console.error(`[fulfill] Failed to encode calldata: ${e.message}`);
+        }
+      }
+
       await storage.updatePurchaseStatus(purchaseId, "pending_signature");
 
       res.json({ fulfillment, purchaseId });
@@ -187,30 +200,55 @@ export async function registerRoutes(
       const escrowAddress = clientContractAddress || process.env.ESCROW_CONTRACT_ADDRESS;
       const fulfillerAddr = escrowAddress || walletAddress;
 
+      console.log(`[batch-fulfill] Sweep ${id}: ${purchases.length} queued purchases, fulfiller=${fulfillerAddr}`);
+
       const items: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = [];
 
       for (const purchase of purchases) {
         try {
+          console.log(`[batch-fulfill] Fetching fulfillment for purchase ${purchase.id}, orderHash=${purchase.orderHash}, protocolAddress=${purchase.protocolAddress}`);
           const fulfillment = await getFulfillmentData(
             purchase.orderHash,
             purchase.protocolAddress || "",
             fulfillerAddr
           );
 
-          if (fulfillment?.fulfillment_data?.transaction) {
-            items.push({
-              purchaseId: purchase.id,
-              tokenId: purchase.tokenId,
-              price: purchase.price,
-              fulfillment,
-            });
+          const txn = fulfillment?.fulfillment_data?.transaction;
+          if (txn) {
+            let encodedData = txn.data;
+            if (!encodedData && txn.input_data && txn.function) {
+              try {
+                const fnSig = txn.function as string;
+                const iface = new ethers.Interface([`function ${fnSig}`]);
+                const fnName = fnSig.split("(")[0];
+                encodedData = iface.encodeFunctionData(fnName, Object.values(txn.input_data));
+                console.log(`[batch-fulfill] Encoded calldata for purchase ${purchase.id} using ${fnName} (${encodedData.slice(0, 20)}...)`);
+              } catch (encodeErr: any) {
+                console.error(`[batch-fulfill] Failed to encode calldata for purchase ${purchase.id}: ${encodeErr.message}. Function: ${txn.function}`);
+              }
+            }
+
+            if (encodedData && txn.to) {
+              fulfillment.fulfillment_data.transaction.data = encodedData;
+              console.log(`[batch-fulfill] Got valid fulfillment for purchase ${purchase.id}, target=${txn.to}`);
+              items.push({
+                purchaseId: purchase.id,
+                tokenId: purchase.tokenId,
+                price: purchase.price,
+                fulfillment,
+              });
+            } else {
+              console.log(`[batch-fulfill] Fulfillment has transaction but missing encoded data or target for purchase ${purchase.id}. to=${txn.to}, hasData=${!!encodedData}, function=${txn.function}`);
+            }
           } else {
-            console.log(`[opensea] Fulfillment missing transaction data for purchase ${purchase.id}, skipping (stays queued)`);
+            console.log(`[batch-fulfill] Fulfillment missing transaction data for purchase ${purchase.id}. Response keys: ${fulfillment ? Object.keys(fulfillment).join(', ') : 'null'}. Full response: ${JSON.stringify(fulfillment).slice(0, 500)}`);
           }
         } catch (err: any) {
-          console.error(`[opensea] Fulfillment error for purchase ${purchase.id}: ${err.message}`);
+          console.error(`[batch-fulfill] Fulfillment error for purchase ${purchase.id}: ${err.message}`);
         }
       }
+
+      console.log(`[batch-fulfill] Returning ${items.length} valid items out of ${purchases.length} purchases`);
 
       res.json({ items });
     } catch (error) {

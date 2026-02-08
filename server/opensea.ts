@@ -1,4 +1,5 @@
 import { log } from "./index";
+import { encodeFunctionData, parseAbi } from "viem";
 
 const OPENSEA_API_BASE = "https://api.opensea.io/api/v2";
 const APECHAIN = "ape_chain";
