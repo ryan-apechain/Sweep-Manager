@@ -178,6 +178,32 @@ export function useEscrowBalance(contractAddress: `0x${string}` | null, sweepId:
   };
 }
 
+export function useBatchExecutePurchases(contractAddress: `0x${string}` | null) {
+  const { writeContractAsync } = useWriteContract();
+
+  const batchExecute = useCallback(
+    async (
+      sweepId: string,
+      walletAddress: string,
+      targets: `0x${string}`[],
+      calldatas: `0x${string}`[],
+      values: bigint[]
+    ) => {
+      if (!contractAddress) throw new Error("No escrow contract deployed");
+      const bytes32Id = sweepIdToBytes32(sweepId, walletAddress);
+      return writeContractAsync({
+        address: contractAddress,
+        abi: SWEEP_ESCROW_ABI,
+        functionName: "batchExecutePurchases",
+        args: [bytes32Id, targets, calldatas, values],
+      });
+    },
+    [contractAddress, writeContractAsync]
+  );
+
+  return { batchExecute };
+}
+
 export function useEscrowSweep(contractAddress: `0x${string}` | null, sweepId: string, walletAddress?: string) {
   const bytes32Id = sweepIdToBytes32(sweepId, walletAddress);
 

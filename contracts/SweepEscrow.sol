@@ -14,6 +14,8 @@ contract SweepEscrow {
     event Deposited(bytes32 indexed sweepId, address indexed owner, uint256 amount);
     event Withdrawn(bytes32 indexed sweepId, address indexed owner, uint256 amount);
     event SweepCancelled(bytes32 indexed sweepId, address indexed owner, uint256 refunded);
+    event PurchaseExecuted(bytes32 indexed sweepId, address indexed target, uint256 value, bool success);
+    event BatchExecuted(bytes32 indexed sweepId, uint256 total, uint256 succeeded, uint256 totalSpent);
 
     modifier onlySweepOwner(bytes32 sweepId) {
         require(sweeps[sweepId].owner == msg.sender, "Not sweep owner");
@@ -67,6 +69,43 @@ contract SweepEscrow {
         }
 
         emit SweepCancelled(sweepId, msg.sender, refund);
+    }
+
+    function batchExecutePurchases(
+        bytes32 sweepId,
+        address[] calldata targets,
+        bytes[] calldata calldatas,
+        uint256[] calldata values
+    ) external onlySweepOwner(sweepId) {
+        Sweep storage sweep = sweeps[sweepId];
+        require(sweep.active, "Sweep not active");
+        require(targets.length == calldatas.length && calldatas.length == values.length, "Length mismatch");
+        require(targets.length > 0, "Empty batch");
+
+        uint256 totalValue = 0;
+        for (uint256 i = 0; i < values.length; i++) {
+            totalValue += values[i];
+        }
+        require(sweep.balance >= totalValue, "Insufficient escrow balance");
+
+        uint256 succeeded = 0;
+        uint256 totalSpent = 0;
+
+        for (uint256 i = 0; i < targets.length; i++) {
+            sweep.balance -= values[i];
+            (bool success, ) = targets[i].call{value: values[i]}(calldatas[i]);
+
+            emit PurchaseExecuted(sweepId, targets[i], values[i], success);
+
+            if (success) {
+                succeeded++;
+                totalSpent += values[i];
+            } else {
+                sweep.balance += values[i];
+            }
+        }
+
+        emit BatchExecuted(sweepId, targets.length, succeeded, totalSpent);
     }
 
     function getSweep(bytes32 sweepId) external view returns (

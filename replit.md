@@ -44,15 +44,16 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 1. Engine finds eligible listings → queues as `sweep_purchases` (status: queued)
 2. User sees pending purchases on sweep detail page
 3. Two execution modes:
-   - **Execute All**: User clicks once, client batch-fetches fulfillment data from server, then sequentially sends each transaction (auto-advancing through the queue)
-   - **Auto-Buy**: Toggle on the sweep detail page. When enabled, client auto-executes any new queued purchases as the engine finds them (polling every 5s)
-4. For each purchase: server gets OpenSea fulfillment data → client signs Seaport transaction → waits for confirmation → server records result
-5. Execution can be stopped mid-batch via Stop button; wallet rejection stops the entire batch
+   - **Execute All**: User clicks once, client batch-fetches fulfillment data from server, then calls `batchExecutePurchases` on the escrow contract — all items purchased in a single transaction with one wallet signature, using escrowed funds
+   - **Auto-Buy**: Toggle on the sweep detail page. When enabled, client auto-executes any new queued purchases as the engine finds them (polling every 5s), using the same batch escrow transaction approach
+4. Flow: server gets OpenSea fulfillment data for all queued items → client builds arrays of (target, calldata, value) → client calls escrow `batchExecutePurchases` → single wallet signature → escrow contract forwards each Seaport call with escrowed funds → server records results
+5. Purchases are paid from escrow deposits, not directly from the wallet
 6. On confirmation, server updates sweep progress (items acquired, amount spent)
 
 ## Smart Contract
 - **SweepEscrow.sol**: Holds APE deposits per sweep, tracks owner/balance/totalDeposited/active
-- Functions: deposit(bytes32), withdraw(bytes32), cancel(bytes32), getSweep(bytes32), getBalance(bytes32)
+- Functions: deposit(bytes32), withdraw(bytes32), cancel(bytes32), batchExecutePurchases(bytes32, address[], bytes[], uint256[]), getSweep(bytes32), getBalance(bytes32)
+- `batchExecutePurchases`: Takes arrays of Seaport contract targets, calldata, and values. Executes all purchases in a single transaction using escrowed funds. Each failed sub-call refunds its value back to the sweep balance; successful calls deduct from balance.
 - Sweep IDs on-chain are keccak256(walletAddress + sweepUUID) to prevent ownership hijacking
 - Contract address is stored server-side and can only be set once (immutable after first set)
 
@@ -86,6 +87,7 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 - `ESCROW_CONTRACT_ADDRESS` - (optional) Pre-deployed escrow contract address
 
 ## Recent Changes
+- 2026-02-08: Redesigned purchase execution to use escrow contract's batchExecutePurchases - single signature buys all items using escrowed funds
 - 2026-02-08: Added automated sweep engine with OpenSea API v2 integration
 - 2026-02-08: Added purchase queue, fulfillment flow, and activity logging
 - 2026-02-08: Added sweep_activity_logs and sweep_purchases database tables
