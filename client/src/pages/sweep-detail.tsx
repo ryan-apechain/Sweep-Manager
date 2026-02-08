@@ -399,10 +399,20 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
 
       setProgress(null);
     } catch (err: any) {
-      const isRejection = err?.message?.includes("User rejected") || err?.message?.includes("denied");
+      const msg = err?.message || String(err);
+      const isRejection = msg.includes("User rejected") || msg.includes("denied");
+      const isWalletDisconnect = msg.includes("runtime.sendMessage") ||
+        msg.includes("Cannot read properties of undefined") ||
+        msg.includes("disconnected") ||
+        msg.includes("getChainId");
+
       toast({
-        title: isRejection ? "Transaction cancelled" : "Batch execution error",
-        description: isRejection ? "You rejected the transaction in your wallet." : err.message,
+        title: isRejection ? "Transaction cancelled" :
+               isWalletDisconnect ? "Wallet connection lost" :
+               "Batch execution error",
+        description: isRejection ? "You rejected the transaction in your wallet." :
+                     isWalletDisconnect ? "Your wallet extension lost connection. Please refresh the page and try again." :
+                     msg,
         variant: "destructive",
       });
       setProgress(null);
