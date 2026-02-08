@@ -5,9 +5,17 @@ import {
   useReadContract,
   useDeployContract,
   useAccount,
+  useSwitchChain,
 } from "wagmi";
 import { parseEther, keccak256, encodePacked } from "viem";
 import { SWEEP_ESCROW_ABI, SWEEP_ESCROW_BYTECODE } from "./contract";
+import { apeChain } from "./wagmi";
+
+async function ensureApeChain(chainId: number | undefined, switchChainAsync: (args: { chainId: number }) => Promise<any>) {
+  if (chainId !== apeChain.id) {
+    await switchChainAsync({ chainId: apeChain.id });
+  }
+}
 
 const CONTRACT_ADDRESS_KEY = "sweepEscrowContractAddress";
 
@@ -32,6 +40,8 @@ export function sweepIdToBytes32(sweepId: string, walletAddress?: string): `0x${
 
 export function useDeployEscrow() {
   const { deployContract, data: hash, isPending, error, reset } = useDeployContract();
+  const { chainId } = useAccount();
+  const { switchChainAsync } = useSwitchChain();
 
   const { data: receipt, isLoading: isConfirming } = useWaitForTransactionReceipt({
     hash,
@@ -43,12 +53,13 @@ export function useDeployEscrow() {
     }
   }, [receipt]);
 
-  const deploy = useCallback(() => {
+  const deploy = useCallback(async () => {
+    await ensureApeChain(chainId, switchChainAsync);
     deployContract({
       abi: SWEEP_ESCROW_ABI,
       bytecode: SWEEP_ESCROW_BYTECODE,
     });
-  }, [deployContract]);
+  }, [deployContract, chainId, switchChainAsync]);
 
   return {
     deploy,
@@ -63,6 +74,8 @@ export function useDeployEscrow() {
 
 export function useDeposit(contractAddress: `0x${string}` | null, sweepId: string, walletAddress?: string) {
   const bytes32Id = sweepIdToBytes32(sweepId, walletAddress);
+  const { chainId } = useAccount();
+  const { switchChainAsync } = useSwitchChain();
 
   const { writeContract, data: hash, isPending, error, reset } = useWriteContract();
 
@@ -71,17 +84,19 @@ export function useDeposit(contractAddress: `0x${string}` | null, sweepId: strin
   });
 
   const deposit = useCallback(
-    (amountInApe: string) => {
+    async (amountInApe: string) => {
       if (!contractAddress) return;
+      await ensureApeChain(chainId, switchChainAsync);
       writeContract({
         address: contractAddress,
         abi: SWEEP_ESCROW_ABI,
         functionName: "deposit",
         args: [bytes32Id],
         value: parseEther(amountInApe),
+        chainId: apeChain.id,
       });
     },
-    [contractAddress, bytes32Id, writeContract]
+    [contractAddress, bytes32Id, writeContract, chainId, switchChainAsync]
   );
 
   return {
@@ -98,6 +113,8 @@ export function useDeposit(contractAddress: `0x${string}` | null, sweepId: strin
 
 export function useWithdraw(contractAddress: `0x${string}` | null, sweepId: string, walletAddress?: string) {
   const bytes32Id = sweepIdToBytes32(sweepId, walletAddress);
+  const { chainId } = useAccount();
+  const { switchChainAsync } = useSwitchChain();
 
   const { writeContract, data: hash, isPending, error, reset } = useWriteContract();
 
@@ -105,15 +122,17 @@ export function useWithdraw(contractAddress: `0x${string}` | null, sweepId: stri
     hash,
   });
 
-  const withdraw = useCallback(() => {
+  const withdraw = useCallback(async () => {
     if (!contractAddress) return;
+    await ensureApeChain(chainId, switchChainAsync);
     writeContract({
       address: contractAddress,
       abi: SWEEP_ESCROW_ABI,
       functionName: "withdraw",
       args: [bytes32Id],
+      chainId: apeChain.id,
     });
-  }, [contractAddress, bytes32Id, writeContract]);
+  }, [contractAddress, bytes32Id, writeContract, chainId, switchChainAsync]);
 
   return {
     withdraw,
@@ -129,6 +148,8 @@ export function useWithdraw(contractAddress: `0x${string}` | null, sweepId: stri
 
 export function useCancelEscrow(contractAddress: `0x${string}` | null, sweepId: string, walletAddress?: string) {
   const bytes32Id = sweepIdToBytes32(sweepId, walletAddress);
+  const { chainId } = useAccount();
+  const { switchChainAsync } = useSwitchChain();
 
   const { writeContract, data: hash, isPending, error, reset } = useWriteContract();
 
@@ -136,15 +157,17 @@ export function useCancelEscrow(contractAddress: `0x${string}` | null, sweepId: 
     hash,
   });
 
-  const cancel = useCallback(() => {
+  const cancel = useCallback(async () => {
     if (!contractAddress) return;
+    await ensureApeChain(chainId, switchChainAsync);
     writeContract({
       address: contractAddress,
       abi: SWEEP_ESCROW_ABI,
       functionName: "cancel",
       args: [bytes32Id],
+      chainId: apeChain.id,
     });
-  }, [contractAddress, bytes32Id, writeContract]);
+  }, [contractAddress, bytes32Id, writeContract, chainId, switchChainAsync]);
 
   return {
     cancel,
@@ -180,6 +203,8 @@ export function useEscrowBalance(contractAddress: `0x${string}` | null, sweepId:
 
 export function useBatchExecutePurchases(contractAddress: `0x${string}` | null) {
   const { writeContractAsync } = useWriteContract();
+  const { chainId } = useAccount();
+  const { switchChainAsync } = useSwitchChain();
 
   const batchExecute = useCallback(
     async (
@@ -190,15 +215,17 @@ export function useBatchExecutePurchases(contractAddress: `0x${string}` | null) 
       values: bigint[]
     ) => {
       if (!contractAddress) throw new Error("No escrow contract deployed");
+      await ensureApeChain(chainId, switchChainAsync);
       const bytes32Id = sweepIdToBytes32(sweepId, walletAddress);
       return writeContractAsync({
         address: contractAddress,
         abi: SWEEP_ESCROW_ABI,
         functionName: "batchExecutePurchases",
         args: [bytes32Id, targets, calldatas, values],
+        chainId: apeChain.id,
       });
     },
-    [contractAddress, writeContractAsync]
+    [contractAddress, writeContractAsync, chainId, switchChainAsync]
   );
 
   return { batchExecute };
