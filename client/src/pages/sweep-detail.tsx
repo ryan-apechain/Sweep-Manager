@@ -289,9 +289,9 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
         walletAddress: address,
       });
       const data = await res.json();
-      const batchItems: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = data.items;
+      const batchItems: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = data?.items || [];
 
-      if (!batchItems || batchItems.length === 0) {
+      if (batchItems.length === 0) {
         toast({ title: "No purchases to execute", description: "All queued items have been processed or none are available." });
         setProgress(null);
         isExecutingRef.current = false;
@@ -304,11 +304,22 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
       const purchaseIds: string[] = [];
 
       for (const item of batchItems) {
-        const txData = item.fulfillment.fulfillment_data.transaction;
+        const txData = item.fulfillment?.fulfillment_data?.transaction;
+        if (!txData?.to || !txData?.data) {
+          console.warn("Skipping item with missing fulfillment transaction data:", item.purchaseId);
+          continue;
+        }
         targets.push(txData.to as `0x${string}`);
         calldatas.push(txData.data as `0x${string}`);
         values.push(txData.value ? BigInt(txData.value) : BigInt(0));
         purchaseIds.push(item.purchaseId);
+      }
+
+      if (targets.length === 0) {
+        toast({ title: "No valid purchases", description: "None of the queued items had valid fulfillment data." });
+        setProgress(null);
+        isExecutingRef.current = false;
+        return;
       }
 
       setProgress({
