@@ -1,4 +1,5 @@
 import { log } from "./index";
+import { ethers } from "ethers";
 
 const OPENSEA_API_BASE = "https://api.opensea.io/api/v2";
 const APECHAIN = "ape_chain";
@@ -130,6 +131,52 @@ export async function getListingsByContract(
   return getListingsForCollection(slug, limit);
 }
 
+function structToArray(value: any): any {
+  if (value === null || value === undefined) return value;
+  if (typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(structToArray);
+  return Object.values(value).map(structToArray);
+}
+
+function tryEncodeCalldata(fnSignature: string, inputData: Record<string, any>): string | null {
+  try {
+    const iface = new ethers.Interface([`function ${fnSignature}`]);
+    const fnName = fnSignature.split("(")[0];
+    const fragment = iface.getFunction(fnName);
+    if (!fragment) {
+      log(`[encode] Function fragment not found for: ${fnName}`, "opensea");
+      return null;
+    }
+
+    const orderedArgs = fragment.inputs.map((input) => {
+      const value = inputData[input.name];
+      if (value === undefined) {
+        log(`[encode] Missing param ${input.name} in input_data`, "opensea");
+        return null;
+      }
+      if (input.type.includes("tuple") || input.type.includes("(")) {
+        return structToArray(value);
+      }
+      return value;
+    });
+
+    if (orderedArgs.some((a) => a === null)) {
+      log(`[encode] Some params were missing, attempting positional fallback`, "opensea");
+      const positionalArgs = Object.values(inputData).map(structToArray);
+      try {
+        return iface.encodeFunctionData(fnName, positionalArgs);
+      } catch {
+        return null;
+      }
+    }
+
+    return iface.encodeFunctionData(fnName, orderedArgs);
+  } catch (err: any) {
+    log(`[encode] Encoding failed: ${err.message?.slice(0, 200)}`, "opensea");
+    return null;
+  }
+}
+
 export async function getFulfillmentData(
   orderHash: string,
   protocolAddress: string,
@@ -167,11 +214,20 @@ export async function getFulfillmentData(
     const txn = data?.fulfillment_data?.transaction;
     if (txn) {
       log(`Fulfillment OK for ${orderHash}: to=${txn.to}, hasData=${!!txn.data}, hasInputData=${!!txn.input_data}, fn=${(txn.function as string)?.slice(0, 80) || 'none'}, value=${txn.value}`, "opensea");
-      if (txn.data) {
-        log(`Fulfillment has pre-encoded data (length ${txn.data.length}): ${txn.data.slice(0, 74)}...`, "opensea");
+
+      if (!txn.data && txn.input_data && txn.function) {
+        log(`[fulfillment] No pre-encoded data, encoding from input_data + function signature`, "opensea");
+        const encoded = tryEncodeCalldata(txn.function as string, txn.input_data);
+        if (encoded) {
+          txn.data = encoded;
+          log(`[fulfillment] Encoded calldata successfully (${encoded.slice(0, 20)}...)`, "opensea");
+        } else {
+          log(`[fulfillment] WARNING: Failed to encode calldata for ${orderHash}`, "opensea");
+        }
       }
-      if (txn.input_data) {
-        log(`Fulfillment input_data keys: ${JSON.stringify(Object.keys(txn.input_data))}`, "opensea");
+
+      if (txn.data) {
+        log(`Fulfillment has data (length ${txn.data.length}): ${txn.data.slice(0, 74)}...`, "opensea");
       }
     } else {
       log(`Fulfillment response missing transaction for ${orderHash}: ${JSON.stringify(data).slice(0, 500)}`, "opensea");
