@@ -386,9 +386,11 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
           continue;
         }
 
+        const itemValue = txData.value ? BigInt(txData.value) : BigInt(0);
+        console.log(`[executeBatch] Item ${item.purchaseId}: target=${txData.to}, value=${txData.value} (raw) -> ${itemValue.toString()} (BigInt), calldata length=${calldata.length}`);
         targets.push(txData.to as `0x${string}`);
         calldatas.push(calldata);
-        values.push(txData.value ? BigInt(txData.value) : BigInt(0));
+        values.push(itemValue);
         purchaseIds.push(item.purchaseId);
       }
 
@@ -482,14 +484,25 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
         msg.includes("Cannot read properties of undefined") ||
         msg.includes("disconnected") ||
         msg.includes("getChainId");
+      const isPreflightError = msg.includes("Sweep not found") ||
+        msg.includes("Sweep is not active") ||
+        msg.includes("Sweep owner mismatch") ||
+        msg.includes("Insufficient escrow");
+      const isSimError = msg.includes("Transaction would fail");
+
+      console.error(`[executeBatch] Error:`, msg);
 
       toast({
         title: isRejection ? "Transaction cancelled" :
                isWalletDisconnect ? "Wallet connection lost" :
+               isPreflightError ? "Escrow check failed" :
+               isSimError ? "Transaction simulation failed" :
                "Batch execution error",
         description: isRejection ? "You rejected the transaction in your wallet." :
                      isWalletDisconnect ? "Your wallet extension lost connection. Please refresh the page and try again." :
-                     msg,
+                     isPreflightError ? msg :
+                     isSimError ? msg :
+                     msg.length > 300 ? msg.slice(0, 300) + "..." : msg,
         variant: "destructive",
       });
       setProgress(null);

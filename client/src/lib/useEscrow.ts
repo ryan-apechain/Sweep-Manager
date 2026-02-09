@@ -7,9 +7,10 @@ import {
   useAccount,
   useSwitchChain,
 } from "wagmi";
-import { parseEther, keccak256, encodePacked } from "viem";
+import { readContract, simulateContract, estimateGas } from "@wagmi/core";
+import { parseEther, keccak256, encodePacked, formatEther, encodeFunctionData } from "viem";
 import { SWEEP_ESCROW_ABI, SWEEP_ESCROW_BYTECODE } from "./contract";
-import { apeChain } from "./wagmi";
+import { apeChain, wagmiConfig } from "./wagmi";
 
 async function ensureApeChain(chainId: number | undefined, switchChainAsync: (args: { chainId: number }) => Promise<any>) {
   if (chainId !== apeChain.id) {
@@ -217,12 +218,104 @@ export function useBatchExecutePurchases(contractAddress: `0x${string}` | null) 
       if (!contractAddress) throw new Error("No escrow contract deployed");
       await ensureApeChain(chainId, switchChainAsync);
       const bytes32Id = sweepIdToBytes32(sweepId, walletAddress);
+
+      const totalValue = values.reduce((sum, v) => sum + v, BigInt(0));
+      console.log(`[batchExecute] Pre-flight check:`, {
+        contractAddress,
+        sweepId,
+        bytes32Id,
+        walletAddress,
+        targetsCount: targets.length,
+        totalValue: formatEther(totalValue) + " APE",
+        targets: targets,
+        calldataLengths: calldatas.map(c => c.length),
+        values: values.map(v => formatEther(v)),
+      });
+
+      try {
+        const sweepData = await readContract(wagmiConfig, {
+          address: contractAddress,
+          abi: SWEEP_ESCROW_ABI,
+          functionName: "getSweep",
+          args: [bytes32Id],
+          chainId: apeChain.id,
+        }) as [string, bigint, bigint, boolean];
+
+        const [owner, balance, totalDeposited, active] = sweepData;
+        console.log(`[batchExecute] On-chain sweep state:`, {
+          owner,
+          balance: formatEther(balance) + " APE",
+          totalDeposited: formatEther(totalDeposited) + " APE",
+          active,
+        });
+
+        if (owner === "0x0000000000000000000000000000000000000000") {
+          throw new Error("Sweep not found on-chain. Have you deposited funds into the escrow?");
+        }
+        if (!active) {
+          throw new Error("Sweep is not active on-chain. It may have been cancelled or withdrawn.");
+        }
+        if (owner.toLowerCase() !== walletAddress.toLowerCase()) {
+          throw new Error(`Sweep owner mismatch. On-chain owner: ${owner.slice(0, 10)}..., your wallet: ${walletAddress.slice(0, 10)}...`);
+        }
+        if (balance < totalValue) {
+          throw new Error(`Insufficient escrow balance. Need ${formatEther(totalValue)} APE but only ${formatEther(balance)} APE available.`);
+        }
+      } catch (prefErr: any) {
+        if (prefErr.message?.startsWith("Sweep not found") ||
+            prefErr.message?.startsWith("Sweep is not") ||
+            prefErr.message?.startsWith("Sweep owner") ||
+            prefErr.message?.startsWith("Insufficient escrow")) {
+          throw prefErr;
+        }
+        console.warn(`[batchExecute] Pre-flight read failed (non-blocking):`, prefErr.message?.slice(0, 200));
+      }
+
+      try {
+        console.log(`[batchExecute] Running simulation...`);
+        await simulateContract(wagmiConfig, {
+          address: contractAddress,
+          abi: SWEEP_ESCROW_ABI,
+          functionName: "batchExecutePurchases",
+          args: [bytes32Id, targets, calldatas, values],
+          account: walletAddress as `0x${string}`,
+          chainId: apeChain.id,
+        });
+        console.log(`[batchExecute] Simulation passed!`);
+      } catch (simErr: any) {
+        const reason = simErr?.cause?.reason || simErr?.shortMessage || simErr?.message || "Unknown reason";
+        console.error(`[batchExecute] Simulation FAILED:`, reason);
+        console.error(`[batchExecute] Full sim error:`, JSON.stringify(simErr, null, 2).slice(0, 1000));
+        throw new Error(`Transaction would fail: ${reason}`);
+      }
+
+      let gasEstimate: bigint;
+      try {
+        const callData = encodeFunctionData({
+          abi: SWEEP_ESCROW_ABI,
+          functionName: "batchExecutePurchases",
+          args: [bytes32Id, targets, calldatas, values],
+        });
+        gasEstimate = await estimateGas(wagmiConfig, {
+          to: contractAddress,
+          data: callData,
+          account: walletAddress as `0x${string}`,
+          chainId: apeChain.id,
+        });
+        gasEstimate = gasEstimate * BigInt(150) / BigInt(100);
+        console.log(`[batchExecute] Gas estimate with 50% buffer: ${gasEstimate.toString()}`);
+      } catch (gasErr: any) {
+        console.warn(`[batchExecute] Gas estimation failed, using fallback:`, gasErr.message?.slice(0, 200));
+        gasEstimate = BigInt(5000000);
+      }
+
       return writeContractAsync({
         address: contractAddress,
         abi: SWEEP_ESCROW_ABI,
         functionName: "batchExecutePurchases",
         args: [bytes32Id, targets, calldatas, values],
         chainId: apeChain.id,
+        gas: gasEstimate,
       });
     },
     [contractAddress, writeContractAsync, chainId, switchChainAsync]
