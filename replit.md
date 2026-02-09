@@ -38,9 +38,9 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 1. Engine finds eligible listings → queues as `sweep_purchases` (status: queued)
 2. User sees pending purchases on sweep detail page
 3. Two execution modes:
-   - **Execute All**: User clicks once, client batch-fetches fulfillment data from server, then executes each purchase as an individual transaction directly from the wallet to Seaport
+   - **Execute All**: User clicks once, client batch-fetches fulfillment data from server, then bundles all purchases into a single Multicall3 transaction — one wallet signature buys all items
    - **Auto-Buy**: Toggle on the sweep detail page. When enabled, client auto-executes any new queued purchases as the engine finds them (polling every 5s)
-4. Flow: server gets OpenSea fulfillment data (using wallet address as fulfiller) → returns pre-encoded transaction data (to, data, value) → client sends each transaction directly via `sendTransaction` → server records results
+4. Flow: server gets OpenSea fulfillment data (using wallet address as fulfiller) → returns pre-encoded transaction data (to, data, value) → client encodes all calls into a single Multicall3.aggregate3Value transaction → one signature → server records results
 5. Purchases are paid directly from the user's connected wallet
 6. If wallet runs out of APE mid-batch, sweep is marked as `insufficient_funds` status
 7. On confirmation, server updates sweep progress (items acquired, amount spent)
