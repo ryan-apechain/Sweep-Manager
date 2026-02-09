@@ -80,10 +80,13 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 - `OPENSEA_API_KEY` - OpenSea API key for marketplace queries
 
 ## Recent Changes
-- 2026-02-09: Fixed batch encoding to extract order data from alternative response paths when orders array missing
+- 2026-02-09: Rewrote batch Seaport construction to properly extract advancedOrder from OpenSea API input_data
+- 2026-02-09: Fixed fulfillerConduitKey extraction (was looking at wrong path in response)
+- 2026-02-09: Added criteriaResolvers aggregation from individual fulfillment responses
+- 2026-02-09: Batch now skips non-batchable items (basic orders, criteria items) instead of aborting entire batch
+- 2026-02-09: Handles multiple orders per fulfillment response for proper batching
 - 2026-02-09: Fixed auto-buy to properly trigger when toggled on (was not firing due to missing dependency)
 - 2026-02-09: Added purchase ID tracking to prevent auto-buy from re-triggering on same items
-- 2026-02-09: Added diagnostic logging for OpenSea fulfillment response structure
 - 2026-02-09: Removed escrow contract from purchase flow — purchases now paid directly from wallet
 - 2026-02-09: Simplified server endpoints to pass OpenSea's pre-encoded transaction data directly
 - 2026-02-09: Removed contract-address endpoints and DeployContract UI component

@@ -257,11 +257,15 @@ export async function registerRoutes(
         );
 
         if (batchTx) {
-          console.log(`[batch-fulfill] Constructed batch Seaport tx: ${items.length} orders, target=${batchTx.to}, value=${batchTx.value}`);
+          const batchedSet = new Set(batchTx.purchaseIds);
+          const batchedItems = items.filter(i => batchedSet.has(i.purchaseId));
+          const unbatchedItems = items.filter(i => !batchedSet.has(i.purchaseId));
+          console.log(`[batch-fulfill] Constructed batch Seaport tx: ${batchedItems.length} batched, ${unbatchedItems.length} unbatched, target=${batchTx.to}, value=${batchTx.value}`);
           return res.json({
             mode: "batch",
             batchTransaction: batchTx,
-            items: items.map(i => ({ purchaseId: i.purchaseId, tokenId: i.tokenId, price: i.price })),
+            items: batchedItems.map(i => ({ purchaseId: i.purchaseId, tokenId: i.tokenId, price: i.price })),
+            unbatchedItems: unbatchedItems.length > 0 ? unbatchedItems : undefined,
             errors: errors.length > 0 ? errors : undefined,
             totalQueued: purchases.length,
           });
