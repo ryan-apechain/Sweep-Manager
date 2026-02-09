@@ -22,6 +22,7 @@ export interface IStorage {
   getQueuedPurchases(sweepId: string): Promise<SweepPurchase[]>;
   updatePurchaseStatus(id: string, status: string, txHash?: string): Promise<SweepPurchase | undefined>;
   getExistingOrderHashes(sweepId: string): Promise<string[]>;
+  getQueuedPurchaseCount(sweepId: string): Promise<number>;
   getUser(id: string): Promise<User | undefined>;
   getUserByUsername(username: string): Promise<User | undefined>;
   createUser(user: InsertUser): Promise<User>;
@@ -101,6 +102,16 @@ export class DatabaseStorage implements IStorage {
       .from(sweepPurchases)
       .where(eq(sweepPurchases.sweepId, sweepId));
     return rows.map(r => r.orderHash);
+  }
+
+  async getQueuedPurchaseCount(sweepId: string): Promise<number> {
+    const rows = await db.select({ count: sql<number>`count(*)::int` })
+      .from(sweepPurchases)
+      .where(and(
+        eq(sweepPurchases.sweepId, sweepId),
+        inArray(sweepPurchases.status, ["queued", "pending_signature"])
+      ));
+    return rows[0]?.count ?? 0;
   }
 
   async getUser(id: string): Promise<User | undefined> {

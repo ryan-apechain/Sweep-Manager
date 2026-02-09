@@ -402,10 +402,10 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
       }
 
       setProgress({
-        total: batchItems.length,
+        total: targets.length,
         completed: 0,
         failed: 0,
-        currentTokenId: `${batchItems.length} items`,
+        currentTokenId: `${targets.length} items`,
         status: "executing",
       });
 

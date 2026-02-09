@@ -258,12 +258,31 @@ export async function registerRoutes(
         return res.status(403).json({ message: "Not authorized" });
       }
 
-      const purchases = await storage.getQueuedPurchases(id);
-      if (purchases.length === 0) {
+      const allPurchases = await storage.getQueuedPurchases(id);
+      if (allPurchases.length === 0) {
         return res.json({ items: [] });
       }
 
-      console.log(`[batch-fulfill] Sweep ${id}: ${purchases.length} queued purchases, walletAddress=${walletAddress}`);
+      const maxQty = sweep.maxQuantity || Infinity;
+      const remainingSlots = Math.max(0, maxQty - sweep.itemsAcquired);
+      const remainingBudget = parseFloat(sweep.totalBudget) - parseFloat(sweep.amountSpent);
+      let budgetUsed = 0;
+      const budgetLimited: typeof allPurchases = [];
+      for (const p of allPurchases) {
+        if (budgetLimited.length >= remainingSlots) break;
+        const price = parseFloat(p.price);
+        if (budgetUsed + price > remainingBudget) break;
+        budgetUsed += price;
+        budgetLimited.push(p);
+      }
+      const purchases = budgetLimited;
+
+      if (purchases.length === 0) {
+        console.log(`[batch-fulfill] Sweep ${id}: max quantity already reached (acquired: ${sweep.itemsAcquired}, max: ${maxQty})`);
+        return res.json({ items: [], totalQueued: allPurchases.length });
+      }
+
+      console.log(`[batch-fulfill] Sweep ${id}: ${allPurchases.length} queued, fulfilling ${purchases.length} (max: ${maxQty}, acquired: ${sweep.itemsAcquired}), walletAddress=${walletAddress}`);
 
       const items: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = [];
       const errors: string[] = [];

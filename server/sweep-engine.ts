@@ -89,7 +89,14 @@ async function processSweep(sweep: Sweep) {
   const remainingBudget = budget - spent;
   const maxPrice = sweep.maxPricePerItem ? parseFloat(sweep.maxPricePerItem) : Infinity;
   const maxQty = sweep.maxQuantity || Infinity;
-  const remainingQty = maxQty - sweep.itemsAcquired;
+  const alreadyQueuedCount = await storage.getQueuedPurchaseCount(sweep.id);
+  const remainingQty = maxQty - sweep.itemsAcquired - alreadyQueuedCount;
+
+  if (remainingQty <= 0) {
+    log(`Sweep ${sweep.id}: max quantity limit reached (acquired: ${sweep.itemsAcquired}, queued: ${alreadyQueuedCount}, max: ${maxQty})`, "sweep-engine");
+    await storage.addActivityLog(sweep.id, "scan", `Skipped: already have ${sweep.itemsAcquired} acquired + ${alreadyQueuedCount} queued of ${maxQty} max items.`);
+    return;
+  }
 
   const existingHashes = await storage.getExistingOrderHashes(sweep.id);
   const existingHashSet = new Set(existingHashes);
