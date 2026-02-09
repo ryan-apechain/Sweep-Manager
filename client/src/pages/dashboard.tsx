@@ -7,7 +7,6 @@ import { Plus, Shield, Wallet } from "lucide-react";
 import SweepCard from "@/components/sweep-card";
 import StatsOverview from "@/components/stats-overview";
 import EmptyState from "@/components/empty-state";
-import DeployContract from "@/components/deploy-contract";
 import type { Sweep } from "@shared/schema";
 
 function LoadingSkeleton() {
@@ -82,7 +81,6 @@ export default function Dashboard() {
         <LoadingSkeleton />
       ) : (
         <>
-          <DeployContract />
           {!sweeps || sweeps.length === 0 ? (
             <EmptyState />
           ) : (

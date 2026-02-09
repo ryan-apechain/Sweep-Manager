@@ -12,7 +12,6 @@ export interface IStorage {
   getSweep(id: string): Promise<Sweep | undefined>;
   createSweep(sweep: InsertSweep): Promise<Sweep>;
   updateSweepStatus(id: string, status: string): Promise<Sweep | undefined>;
-  updateSweepDeposit(id: string, txHash: string): Promise<Sweep | undefined>;
   getActiveSweeps(): Promise<Sweep[]>;
   updateSweepLastChecked(id: string): Promise<void>;
   updateSweepProgress(id: string, itemsAcquired: number, amountSpent: string): Promise<Sweep | undefined>;
@@ -45,15 +44,6 @@ export class DatabaseStorage implements IStorage {
 
   async updateSweepStatus(id: string, status: string): Promise<Sweep | undefined> {
     const [updated] = await db.update(sweeps).set({ status }).where(eq(sweeps.id, id)).returning();
-    return updated;
-  }
-
-  async updateSweepDeposit(id: string, txHash: string): Promise<Sweep | undefined> {
-    const [updated] = await db
-      .update(sweeps)
-      .set({ depositTxHash: txHash, status: "deposited" })
-      .where(eq(sweeps.id, id))
-      .returning();
     return updated;
   }
 

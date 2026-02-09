@@ -64,7 +64,7 @@ function WalletRequiredPrompt() {
       </div>
       <h2 className="text-2xl font-bold text-foreground mb-2">Wallet Required</h2>
       <p className="text-muted-foreground text-sm max-w-md mb-6">
-        Connect your wallet to create a new sweep. Your wallet address will be used to identify your sweeps and manage escrow deposits.
+        Connect your wallet to create a new sweep. Your wallet address will be used to identify and manage your sweeps.
       </p>
       <Link href="/">
         <Button variant="outline" className="gap-2" data-testid="button-back-to-dashboard">
@@ -129,7 +129,7 @@ export default function CreateSweep() {
     },
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["/api/sweeps"] });
-      toast({ title: "Sweep created", description: "Your sweep has been configured. Deposit funds to activate." });
+      toast({ title: "Sweep created", description: "Your sweep has been configured. Activate it to start scanning for listings." });
       navigate(`/sweep/${data.id}`);
     },
     onError: (error: Error) => {
@@ -415,12 +415,12 @@ export default function CreateSweep() {
             <CardContent className="p-5">
               <div className="flex items-center gap-2 text-sm font-semibold text-foreground mb-3">
                 <Shield className="w-4 h-4 text-primary" />
-                Escrow & Deposit
+                Ready to Sweep
               </div>
               <p className="text-sm text-muted-foreground mb-4">
-                After creating this sweep, you'll be prompted to deposit your funds into an escrow smart contract.
-                The funds will be held securely until the sweep completes according to your timing and parameter settings.
-                You can cancel and withdraw unspent funds at any time.
+                After creating this sweep, activate it to start scanning for eligible listings.
+                Purchases will be paid directly from your connected wallet. Make sure you have enough APE in your wallet to cover the budget.
+                You can pause or cancel the sweep at any time.
               </p>
 
               <div className="flex items-center gap-3 flex-wrap">

@@ -17,8 +17,6 @@ function getStatusColor(status: string) {
   switch (status) {
     case "active":
       return "bg-emerald-500/15 text-emerald-400 border-emerald-500/20";
-    case "deposited":
-      return "bg-blue-500/15 text-blue-400 border-blue-500/20";
     case "pending":
       return "bg-amber-500/15 text-amber-400 border-amber-500/20";
     case "completed":
@@ -26,6 +24,8 @@ function getStatusColor(status: string) {
     case "paused":
       return "bg-orange-500/15 text-orange-400 border-orange-500/20";
     case "cancelled":
+      return "bg-red-500/15 text-red-400 border-red-500/20";
+    case "insufficient_funds":
       return "bg-red-500/15 text-red-400 border-red-500/20";
     default:
       return "bg-muted text-muted-foreground";
@@ -68,7 +68,7 @@ export default function SweepCard({ sweep }: { sweep: Sweep }) {
             className={`${getStatusColor(sweep.status)} capitalize text-xs no-default-hover-elevate no-default-active-elevate`}
             data-testid={`badge-status-${sweep.id}`}
           >
-            {sweep.status}
+            {sweep.status === "insufficient_funds" ? "Low Funds" : sweep.status}
           </Badge>
         </div>
 

@@ -6,105 +6,6 @@ import { z } from "zod";
 import { seedDatabase } from "./seed";
 import { startSweepEngine } from "./sweep-engine";
 import { getFulfillmentData } from "./opensea";
-import { ethers } from "ethers";
-import { SEAPORT_ABI } from "./seaport-abi";
-
-const seaportInterface = new ethers.Interface(SEAPORT_ABI as unknown as any[]);
-
-function sanitizeInputData(value: any): any {
-  if (value === null || value === undefined) return value;
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return value;
-  if (Array.isArray(value)) return value.map(sanitizeInputData);
-  if (typeof value === 'object') {
-    if ('type' in value && value.type === 'BigNumber' && 'hex' in value) return value.hex;
-    if ('hex' in value && typeof value.hex === 'string' && Object.keys(value).length <= 2) return value.hex;
-    const result: Record<string, any> = {};
-    for (const [k, v] of Object.entries(value)) {
-      result[k] = sanitizeInputData(v);
-    }
-    return result;
-  }
-  return value;
-}
-
-function extractFunctionName(fnSig: string): string {
-  const match = fnSig.match(/^(\w+)\s*\(/);
-  return match ? match[1] : fnSig;
-}
-
-function orderParamsByAbi(fragment: ethers.FunctionFragment, inputData: Record<string, any>): any[] {
-  const ordered: any[] = [];
-  for (const input of fragment.inputs) {
-    const paramName = input.name;
-    if (paramName in inputData) {
-      ordered.push(inputData[paramName]);
-    } else {
-      const keys = Object.keys(inputData);
-      const idx = fragment.inputs.indexOf(input);
-      if (idx < keys.length) {
-        ordered.push(inputData[keys[idx]]);
-      } else {
-        ordered.push(undefined);
-      }
-    }
-  }
-  return ordered;
-}
-
-function tryEncodeCalldata(fnSig: string, inputData: any): string | null {
-  const fnName = extractFunctionName(fnSig);
-  const sanitized = sanitizeInputData(inputData);
-
-  console.log(`[encode] Function: ${fnName}, input_data keys: ${JSON.stringify(Object.keys(inputData))}`);
-
-  try {
-    const fragment = seaportInterface.getFunction(fnName);
-    if (!fragment) {
-      console.log(`[encode] Function ${fnName} not found in Seaport ABI`);
-      return null;
-    }
-
-    const orderedParams = orderParamsByAbi(fragment, sanitized);
-    console.log(`[encode] Ordered ${orderedParams.length} params by ABI for ${fnName}: ${fragment.inputs.map(i => i.name).join(', ')}`);
-
-    try {
-      const encoded = seaportInterface.encodeFunctionData(fragment, orderedParams);
-      console.log(`[encode] SUCCESS via Seaport ABI (name-ordered): ${fnName} (selector: ${encoded.slice(0, 10)}, length: ${encoded.length})`);
-      return encoded;
-    } catch (e: any) {
-      console.log(`[encode] Seaport ABI name-ordered failed for ${fnName}: ${e.message?.slice(0, 200)}`);
-    }
-
-    try {
-      const arrayParams = orderedParams.map(v => structToArray(v));
-      const encoded = seaportInterface.encodeFunctionData(fragment, arrayParams);
-      console.log(`[encode] SUCCESS via Seaport ABI (name-ordered + array-converted): ${fnName} (selector: ${encoded.slice(0, 10)})`);
-      return encoded;
-    } catch (e: any) {
-      console.log(`[encode] Seaport ABI name-ordered + array-convert failed for ${fnName}: ${e.message?.slice(0, 200)}`);
-    }
-
-    const fallbackValues = Object.values(sanitized);
-    try {
-      const encoded = seaportInterface.encodeFunctionData(fragment, fallbackValues);
-      console.log(`[encode] SUCCESS via Seaport ABI (Object.values fallback): ${fnName} (selector: ${encoded.slice(0, 10)})`);
-      return encoded;
-    } catch (e: any) {
-      console.log(`[encode] Seaport ABI Object.values fallback failed: ${e.message?.slice(0, 200)}`);
-    }
-  } catch (e: any) {
-    console.log(`[encode] Seaport ABI lookup failed for ${fnName}: ${e.message?.slice(0, 200)}`);
-  }
-
-  return null;
-}
-
-function structToArray(value: any): any {
-  if (value === null || value === undefined) return value;
-  if (typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(structToArray);
-  return Object.values(value).map(structToArray);
-}
 
 export async function registerRoutes(
   httpServer: Server,
@@ -154,7 +55,7 @@ export async function registerRoutes(
   });
 
   const statusUpdateSchema = z.object({
-    status: z.enum(["pending", "deposited", "active", "paused", "completed", "cancelled"]),
+    status: z.enum(["pending", "active", "paused", "completed", "cancelled", "insufficient_funds"]),
   });
 
   app.patch("/api/sweeps/:id/status", async (req, res) => {
@@ -172,24 +73,6 @@ export async function registerRoutes(
       }
       console.error("Error updating sweep:", error);
       res.status(500).json({ message: "Failed to update sweep" });
-    }
-  });
-
-  app.post("/api/sweeps/:id/deposit", async (req, res) => {
-    try {
-      const { id } = req.params;
-      const { txHash } = req.body;
-      if (!txHash) {
-        return res.status(400).json({ message: "Transaction hash is required" });
-      }
-      const sweep = await storage.updateSweepDeposit(id, txHash);
-      if (!sweep) {
-        return res.status(404).json({ message: "Sweep not found" });
-      }
-      res.json(sweep);
-    } catch (error) {
-      console.error("Error recording deposit:", error);
-      res.status(500).json({ message: "Failed to record deposit" });
     }
   });
 
@@ -219,7 +102,7 @@ export async function registerRoutes(
   app.post("/api/sweeps/:id/purchases/:purchaseId/fulfill", async (req, res) => {
     try {
       const { id, purchaseId } = req.params;
-      const { walletAddress, contractAddress: clientContract } = req.body;
+      const { walletAddress } = req.body;
 
       if (!walletAddress) {
         return res.status(400).json({ message: "Wallet address required" });
@@ -240,14 +123,12 @@ export async function registerRoutes(
         return res.status(404).json({ message: "Purchase not found or already processed" });
       }
 
-      const escrowAddress = clientContract || process.env.ESCROW_CONTRACT_ADDRESS || null;
-      const fulfillerForOpenSea = escrowAddress || walletAddress;
-      console.log(`[fulfill] Using fulfiller: ${fulfillerForOpenSea} (escrow is msg.sender for zone validation)`);
+      console.log(`[fulfill] Using fulfiller: ${walletAddress} (direct wallet payment)`);
 
       const fulfillment = await getFulfillmentData(
         purchase.orderHash,
         purchase.protocolAddress || "",
-        fulfillerForOpenSea
+        walletAddress
       );
 
       if (!fulfillment) {
@@ -256,26 +137,11 @@ export async function registerRoutes(
       }
 
       const txn = fulfillment?.fulfillment_data?.transaction;
-
-      if (txn?.input_data && escrowAddress && walletAddress.toLowerCase() !== escrowAddress.toLowerCase()) {
-        const recipientKey = Object.keys(txn.input_data).find((k: string) => k.toLowerCase() === 'recipient');
-        if (recipientKey) {
-          const oldRecipient = txn.input_data[recipientKey];
-          txn.input_data[recipientKey] = walletAddress;
-          console.log(`[fulfill] Modified recipient: ${oldRecipient} -> ${walletAddress}`);
-        }
+      if (!txn) {
+        return res.status(502).json({ message: "Fulfillment response missing transaction data" });
       }
 
-      if (txn && txn.input_data && txn.function) {
-        console.log(`[fulfill] Encoding calldata. fn=${(txn.function as string).slice(0, 80)}, input_data keys=${JSON.stringify(Object.keys(txn.input_data))}`);
-        const encoded = tryEncodeCalldata(txn.function as string, txn.input_data);
-        if (encoded) {
-          txn.data = encoded;
-          console.log(`[fulfill] Encoded calldata successfully (${encoded.slice(0, 20)}...)`);
-        } else {
-          console.log(`[fulfill] Server encoding failed, passing raw input_data to client for encoding`);
-        }
-      }
+      console.log(`[fulfill] Got fulfillment for purchase ${purchaseId}, target=${txn.to}, value=${txn.value}, hasData=${!!txn.data}`);
 
       await storage.updatePurchaseStatus(purchaseId, "pending_signature");
 
@@ -289,13 +155,11 @@ export async function registerRoutes(
   app.post("/api/sweeps/:id/purchases/batch-fulfill", async (req, res) => {
     try {
       const { id } = req.params;
-      const { walletAddress, contractAddress: clientContractAddress } = req.body;
+      const { walletAddress } = req.body;
 
       if (!walletAddress) {
         return res.status(400).json({ message: "Wallet address required" });
       }
-
-      const escrowAddress = clientContractAddress || process.env.ESCROW_CONTRACT_ADDRESS || null;
 
       const sweep = await storage.getSweep(id);
       if (!sweep) {
@@ -326,26 +190,23 @@ export async function registerRoutes(
       const purchases = budgetLimited;
 
       if (purchases.length === 0) {
-        console.log(`[batch-fulfill] Sweep ${id}: max quantity already reached (acquired: ${sweep.itemsAcquired}, max: ${maxQty})`);
+        console.log(`[batch-fulfill] Sweep ${id}: budget or quantity limit reached`);
         return res.json({ items: [], totalQueued: allPurchases.length });
       }
 
-      console.log(`[batch-fulfill] Sweep ${id}: ${allPurchases.length} queued, fulfilling ${purchases.length} (max: ${maxQty}, acquired: ${sweep.itemsAcquired}), walletAddress=${walletAddress}, escrow=${escrowAddress}`);
+      console.log(`[batch-fulfill] Sweep ${id}: ${allPurchases.length} queued, fulfilling ${purchases.length}, wallet=${walletAddress} (direct payment)`);
 
       const items: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = [];
       const errors: string[] = [];
 
       for (const purchase of purchases) {
         try {
-          console.log(`[batch-fulfill] Fetching fulfillment for purchase ${purchase.id}, orderHash=${purchase.orderHash}, protocolAddress=${purchase.protocolAddress}`);
-
-          const fulfillerForOpenSea = escrowAddress || walletAddress;
-          console.log(`[batch-fulfill] Using fulfiller: ${fulfillerForOpenSea} (escrow is msg.sender for Seaport zone validation, recipient will be set to ${walletAddress})`);
+          console.log(`[batch-fulfill] Fetching fulfillment for purchase ${purchase.id}, orderHash=${purchase.orderHash}`);
 
           const fulfillment = await getFulfillmentData(
             purchase.orderHash,
             purchase.protocolAddress || "",
-            fulfillerForOpenSea
+            walletAddress
           );
 
           if (!fulfillment) {
@@ -357,39 +218,14 @@ export async function registerRoutes(
 
           const txn = fulfillment?.fulfillment_data?.transaction;
           if (!txn) {
-            const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): fulfillment response missing transaction. Keys: ${Object.keys(fulfillment).join(', ')}`;
+            const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): fulfillment response missing transaction`;
             console.log(`[batch-fulfill] ${msg}`);
             errors.push(msg);
             continue;
           }
 
-          if (txn.input_data && escrowAddress && walletAddress.toLowerCase() !== escrowAddress.toLowerCase()) {
-            const recipientKey = Object.keys(txn.input_data).find(k => k.toLowerCase() === 'recipient');
-            if (recipientKey) {
-              const oldRecipient = txn.input_data[recipientKey];
-              txn.input_data[recipientKey] = walletAddress;
-              console.log(`[batch-fulfill] Modified recipient in input_data: ${oldRecipient} -> ${walletAddress} (NFTs go to user wallet)`);
-            }
-          }
-
-          let encodedData = null;
-          if (txn.input_data && txn.function) {
-            console.log(`[batch-fulfill] Encoding calldata for purchase ${purchase.id}. fn=${(txn.function as string).slice(0, 80)}, input_data keys=${JSON.stringify(Object.keys(txn.input_data))}`);
-            encodedData = tryEncodeCalldata(txn.function as string, txn.input_data);
-            if (encodedData) {
-              console.log(`[batch-fulfill] Encoded calldata for purchase ${purchase.id} (${encodedData.slice(0, 20)}...)`);
-            } else {
-              console.log(`[batch-fulfill] Server encoding failed for purchase ${purchase.id}, passing raw input_data to client`);
-            }
-          } else if (txn.data) {
-            encodedData = txn.data;
-          }
-
-          if (txn.to) {
-            if (encodedData) {
-              fulfillment.fulfillment_data.transaction.data = encodedData;
-            }
-            console.log(`[batch-fulfill] Got fulfillment for purchase ${purchase.id}, target=${txn.to}, value=${txn.value}, hasData=${!!encodedData}, hasInputData=${!!txn.input_data}`);
+          if (txn.to && txn.data) {
+            console.log(`[batch-fulfill] Got fulfillment for purchase ${purchase.id}, target=${txn.to}, value=${txn.value}`);
             items.push({
               purchaseId: purchase.id,
               tokenId: purchase.tokenId,
@@ -397,7 +233,7 @@ export async function registerRoutes(
               fulfillment,
             });
           } else {
-            const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): missing target address`;
+            const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): missing target address or calldata`;
             console.log(`[batch-fulfill] ${msg}`);
             errors.push(msg);
           }
@@ -481,26 +317,6 @@ export async function registerRoutes(
       console.error("Error completing purchase:", error);
       res.status(500).json({ message: "Failed to complete purchase" });
     }
-  });
-
-  let contractAddress: string | null = process.env.ESCROW_CONTRACT_ADDRESS || null;
-  let contractAddressLocked = !!contractAddress;
-
-  app.get("/api/contract-address", (_req, res) => {
-    res.json({ contractAddress, locked: contractAddressLocked });
-  });
-
-  app.post("/api/contract-address", (req, res) => {
-    if (contractAddressLocked) {
-      return res.status(403).json({ message: "Contract address is permanently set and cannot be changed." });
-    }
-    const { address } = req.body;
-    if (!address || !/^0x[a-fA-F0-9]{40}$/.test(address)) {
-      return res.status(400).json({ message: "Invalid contract address" });
-    }
-    contractAddress = address;
-    contractAddressLocked = true;
-    res.json({ contractAddress, locked: true });
   });
 
   return httpServer;

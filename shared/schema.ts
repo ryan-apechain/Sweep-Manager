@@ -3,7 +3,7 @@ import { pgTable, text, varchar, integer, timestamp, numeric } from "drizzle-orm
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
-export const sweepStatusEnum = ["pending", "deposited", "active", "paused", "completed", "cancelled"] as const;
+export const sweepStatusEnum = ["pending", "active", "paused", "completed", "cancelled", "insufficient_funds"] as const;
 export type SweepStatus = typeof sweepStatusEnum[number];
 
 export const sweeps = pgTable("sweeps", {

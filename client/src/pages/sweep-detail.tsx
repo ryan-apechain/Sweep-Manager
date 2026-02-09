@@ -1,10 +1,7 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useRoute, Link } from "wouter";
 import { useAccount } from "wagmi";
-import { waitForTransactionReceipt } from "@wagmi/core";
-import { formatEther, decodeEventLog } from "viem";
-import { SWEEP_ESCROW_ABI } from "@/lib/contract";
-import { SEAPORT_ABI } from "@/lib/seaport-abi";
+import { waitForTransactionReceipt, sendTransaction } from "@wagmi/core";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,14 +10,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient } from "@/lib/queryClient";
-import {
-  useDeposit,
-  useWithdraw,
-  useCancelEscrow,
-  useEscrowBalance,
-  useBatchExecutePurchases,
-  getStoredContractAddress,
-} from "@/lib/useEscrow";
 import { wagmiConfig } from "@/lib/wagmi";
 import {
   ArrowLeft,
@@ -40,7 +29,6 @@ import {
   CheckCircle2,
   AlertCircle,
   Loader2,
-  ArrowDownToLine,
   Activity,
   ShoppingCart,
   Search,
@@ -55,8 +43,6 @@ function getStatusColor(status: string) {
   switch (status) {
     case "active":
       return "bg-emerald-500/15 text-emerald-400 border-emerald-500/20";
-    case "deposited":
-      return "bg-blue-500/15 text-blue-400 border-blue-500/20";
     case "pending":
       return "bg-amber-500/15 text-amber-400 border-amber-500/20";
     case "completed":
@@ -65,32 +51,11 @@ function getStatusColor(status: string) {
       return "bg-orange-500/15 text-orange-400 border-orange-500/20";
     case "cancelled":
       return "bg-red-500/15 text-red-400 border-red-500/20";
+    case "insufficient_funds":
+      return "bg-red-500/15 text-red-400 border-red-500/20";
     default:
       return "bg-muted text-muted-foreground";
   }
-}
-
-function sanitizeValues(value: any): any {
-  if (value === null || value === undefined) return value;
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return value;
-  if (Array.isArray(value)) return value.map(sanitizeValues);
-  if (typeof value === 'object') {
-    if ('type' in value && value.type === 'BigNumber' && 'hex' in value) return value.hex;
-    if ('hex' in value && typeof value.hex === 'string' && Object.keys(value).length <= 2) return value.hex;
-    const result: Record<string, any> = {};
-    for (const [k, v] of Object.entries(value)) {
-      result[k] = sanitizeValues(v);
-    }
-    return result;
-  }
-  return value;
-}
-
-function structToArray(value: any): any {
-  if (value === null || value === undefined) return value;
-  if (typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(structToArray);
-  return Object.values(value).map(structToArray);
 }
 
 function InfoRow({ icon: Icon, label, value, mono = false }: { icon: any; label: string; value: string; mono?: boolean }) {
@@ -100,16 +65,22 @@ function InfoRow({ icon: Icon, label, value, mono = false }: { icon: any; label:
         <Icon className="w-4 h-4 flex-shrink-0 text-primary/70" />
         <span>{label}</span>
       </div>
-      <span className={`text-sm text-foreground text-right ${mono ? "font-mono" : ""}`}>{value}</span>
+      <span className={`text-sm text-foreground text-right break-all ${mono ? "font-mono text-xs" : ""}`}>
+        {value}
+      </span>
     </div>
   );
 }
 
-function formatInterval(minutes: number) {
-  if (minutes < 60) return `Every ${minutes} min`;
-  if (minutes === 60) return "Every hour";
-  if (minutes < 1440) return `Every ${minutes / 60} hours`;
-  return `Every ${minutes / 1440} days`;
+function formatInterval(minutes: number): string {
+  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 1440) {
+    const h = Math.floor(minutes / 60);
+    const m = minutes % 60;
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  const d = Math.floor(minutes / 1440);
+  return `${d} day${d > 1 ? "s" : ""}`;
 }
 
 function TxStatusBanner({ isPending, isConfirming, hash, error, onReset, label }: {
@@ -123,49 +94,40 @@ function TxStatusBanner({ isPending, isConfirming, hash, error, onReset, label }
   if (!isPending && !isConfirming && !error) return null;
 
   return (
-    <Card className="border-primary/30">
-      <CardContent className="p-4">
-        {isPending && (
-          <div className="flex items-center gap-3">
-            <Loader2 className="w-5 h-5 text-primary animate-spin" />
-            <div>
-              <p className="text-sm font-medium text-foreground">Confirm in your wallet</p>
-              <p className="text-xs text-muted-foreground">Please approve the {label} transaction in your wallet</p>
-            </div>
+    <Card className={error ? "border-destructive/30" : "border-primary/30"}>
+      <CardContent className="p-4 flex items-center justify-between gap-3 flex-wrap">
+        <div className="flex items-center gap-2">
+          {error ? (
+            <AlertCircle className="w-4 h-4 text-destructive flex-shrink-0" />
+          ) : (
+            <Loader2 className="w-4 h-4 animate-spin text-primary flex-shrink-0" />
+          )}
+          <div>
+            <p className="text-sm font-medium text-foreground">
+              {error ? `${label} failed` :
+               isPending ? `Confirm ${label} in wallet...` :
+               `Confirming ${label} on-chain...`}
+            </p>
+            {hash && (
+              <a
+                href={`https://apescan.io/tx/${hash}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-xs text-primary flex items-center gap-1 mt-0.5"
+              >
+                {hash.slice(0, 14)}...
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
+            {error && (
+              <p className="text-xs text-muted-foreground mt-0.5">{error.message.slice(0, 200)}</p>
+            )}
           </div>
-        )}
-        {isConfirming && hash && (
-          <div className="flex items-center gap-3">
-            <Loader2 className="w-5 h-5 text-primary animate-spin" />
-            <div>
-              <p className="text-sm font-medium text-foreground">Transaction submitted</p>
-              <div className="flex items-center gap-1">
-                <p className="text-xs text-muted-foreground font-mono">{hash.slice(0, 14)}...{hash.slice(-8)}</p>
-                <a
-                  href={`https://apescan.io/tx/${hash}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-primary"
-                  data-testid="link-pending-tx"
-                >
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              </div>
-              <p className="text-xs text-muted-foreground mt-0.5">Waiting for confirmation on ApeChain...</p>
-            </div>
-          </div>
-        )}
+        </div>
         {error && (
-          <div className="flex items-start gap-3">
-            <AlertCircle className="w-5 h-5 text-destructive flex-shrink-0 mt-0.5" />
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-medium text-destructive">Transaction failed</p>
-              <p className="text-xs text-muted-foreground break-words">{error.message.slice(0, 200)}</p>
-              <Button variant="ghost" size="sm" onClick={onReset} className="mt-2 gap-1.5" data-testid="button-try-again">
-                Try again
-              </Button>
-            </div>
-          </div>
+          <Button variant="outline" size="sm" onClick={onReset} data-testid="button-dismiss-error">
+            Dismiss
+          </Button>
         )}
       </CardContent>
     </Card>
@@ -177,21 +139,19 @@ function getActivityIcon(action: string) {
     case "scan": return Search;
     case "queued": return ShoppingCart;
     case "purchased": return CheckCircle2;
-    case "completed": return CheckCircle2;
     case "failed": return AlertCircle;
-    case "error": return AlertCircle;
+    case "completed": return CheckCircle2;
     default: return Activity;
   }
 }
 
 function getActivityColor(action: string) {
   switch (action) {
+    case "scan": return "text-blue-400";
+    case "queued": return "text-amber-400";
     case "purchased": return "text-emerald-400";
+    case "failed": return "text-red-400";
     case "completed": return "text-violet-400";
-    case "queued": return "text-blue-400";
-    case "scan": return "text-muted-foreground";
-    case "failed":
-    case "error": return "text-destructive";
     default: return "text-muted-foreground";
   }
 }
@@ -200,7 +160,7 @@ function SweepActivitySection({ sweepId }: { sweepId: string }) {
   const { data: logs, isLoading } = useQuery<SweepActivityLog[]>({
     queryKey: ["/api/sweeps", sweepId, "activity"],
     queryFn: async () => {
-      const res = await fetch(`/api/sweeps/${sweepId}/activity?limit=20`);
+      const res = await fetch(`/api/sweeps/${sweepId}/activity?limit=30`);
       if (!res.ok) throw new Error("Failed to fetch activity");
       return res.json();
     },
@@ -217,69 +177,58 @@ function SweepActivitySection({ sweepId }: { sweepId: string }) {
     );
   }
 
+  if (!logs || logs.length === 0) return null;
+
   return (
     <Card>
       <CardContent className="p-5">
-        <div className="flex items-center gap-2 text-sm font-semibold text-foreground mb-4">
+        <div className="flex items-center gap-2 text-sm font-semibold text-foreground mb-1">
           <Activity className="w-4 h-4 text-primary" />
-          Sweep Activity
+          Activity Log
         </div>
 
-        {!logs || logs.length === 0 ? (
-          <div className="text-center py-6">
-            <Search className="w-8 h-8 text-muted-foreground/40 mx-auto mb-2" />
-            <p className="text-sm text-muted-foreground">No activity yet</p>
-            <p className="text-xs text-muted-foreground mt-1">The sweep engine will scan for listings at each interval</p>
-          </div>
-        ) : (
-          <div className="space-y-0 divide-y divide-border">
-            {logs.map((log) => {
-              const Icon = getActivityIcon(log.action);
-              const color = getActivityColor(log.action);
-              return (
-                <div key={log.id} className="flex items-start gap-3 py-3" data-testid={`activity-log-${log.id}`}>
-                  <Icon className={`w-4 h-4 flex-shrink-0 mt-0.5 ${color}`} />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm text-foreground">{log.message}</p>
-                    <div className="flex items-center gap-3 mt-1">
-                      <span className="text-xs text-muted-foreground">
-                        {formatDistanceToNow(new Date(log.createdAt), { addSuffix: true })}
-                      </span>
-                      {(log.listingsFound ?? 0) > 0 && (
-                        <span className="text-xs text-muted-foreground">
-                          {log.listingsFound} found
-                        </span>
-                      )}
-                      {(log.itemsPurchased ?? 0) > 0 && (
-                        <Badge variant="outline" className="text-xs no-default-hover-elevate no-default-active-elevate bg-emerald-500/10 text-emerald-400 border-emerald-500/20">
-                          +{log.itemsPurchased} queued
-                        </Badge>
-                      )}
-                    </div>
+        <div className="space-y-0 divide-y divide-border">
+          {logs.map((log) => {
+            const Icon = getActivityIcon(log.action);
+            const color = getActivityColor(log.action);
+            return (
+              <div key={log.id} className="flex items-start gap-3 py-3" data-testid={`activity-log-${log.id}`}>
+                <Icon className={`w-4 h-4 flex-shrink-0 mt-0.5 ${color}`} />
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm text-foreground">{log.message}</p>
+                  <div className="flex items-center gap-3 mt-1">
+                    <span className="text-xs text-muted-foreground">
+                      {formatDistanceToNow(new Date(log.createdAt), { addSuffix: true })}
+                    </span>
+                    {(log.listingsFound ?? 0) > 0 && (
+                      <span className="text-xs text-blue-400">{log.listingsFound} found</span>
+                    )}
+                    {(log.itemsPurchased ?? 0) > 0 && (
+                      <span className="text-xs text-amber-400">{log.itemsPurchased} purchased</span>
+                    )}
                   </div>
                 </div>
-              );
-            })}
-          </div>
-        )}
+              </div>
+            );
+          })}
+        </div>
       </CardContent>
     </Card>
   );
 }
 
-type ExecutionStatus = "idle" | "fetching" | "executing" | "confirming";
+type ExecutionStatus = "fetching" | "executing" | "confirming";
 interface ExecutionProgress {
   total: number;
   completed: number;
   failed: number;
-  currentTokenId: string;
+  currentItem: string;
   status: ExecutionStatus;
 }
 
-function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: string; sweep: Sweep; contractAddress: `0x${string}` | null }) {
+function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Sweep }) {
   const { address } = useAccount();
   const { toast } = useToast();
-  const { batchExecute } = useBatchExecutePurchases(contractAddress);
 
   const [progress, setProgress] = useState<ExecutionProgress | null>(null);
   const [autoBuyEnabled, setAutoBuyEnabled] = useState(false);
@@ -303,15 +252,14 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
   }, [sweepId]);
 
   const executeBatch = useCallback(async () => {
-    if (!address || !contractAddress || isExecutingRef.current) return;
+    if (!address || isExecutingRef.current) return;
     isExecutingRef.current = true;
 
     try {
-      setProgress({ total: 0, completed: 0, failed: 0, currentTokenId: "", status: "fetching" });
+      setProgress({ total: 0, completed: 0, failed: 0, currentItem: "", status: "fetching" });
 
       const res = await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/batch-fulfill`, {
         walletAddress: address,
-        contractAddress,
       });
       const data = await res.json();
       const batchItems: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = data?.items || [];
@@ -328,138 +276,54 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
         return;
       }
 
-      const targets: `0x${string}`[] = [];
-      const calldatas: `0x${string}`[] = [];
-      const values: bigint[] = [];
-      const purchaseIds: string[] = [];
-
-      for (const item of batchItems) {
-        const txData = item.fulfillment?.fulfillment_data?.transaction;
-        if (!txData?.to) {
-          console.warn("Skipping item with missing target address:", item.purchaseId);
-          continue;
-        }
-
-        let calldata = txData.data as `0x${string}` | undefined;
-
-        if (!calldata && txData.input_data && txData.function) {
-          try {
-            const { Interface } = await import('ethers');
-            const fnSig = txData.function as string;
-            const fnName = fnSig.match(/^(\w+)\s*\(/)?.[1] || fnSig;
-            const inputData = { ...txData.input_data };
-
-            if (address && contractAddress) {
-              const recipientKey = Object.keys(inputData).find(k => k.toLowerCase() === 'recipient');
-              if (recipientKey && inputData[recipientKey]?.toLowerCase() === contractAddress.toLowerCase()) {
-                console.log(`[executeBatch] Client modifying recipient: ${inputData[recipientKey]} -> ${address}`);
-                inputData[recipientKey] = address;
-              }
-            }
-
-            const sanitized = sanitizeValues(inputData);
-
-            const seaportIface = new Interface(SEAPORT_ABI as unknown as any[]);
-            const fragment = seaportIface.getFunction(fnName);
-            if (fragment) {
-              const orderedParams: any[] = [];
-              for (const input of fragment.inputs) {
-                if (input.name in sanitized) {
-                  orderedParams.push(sanitized[input.name]);
-                } else {
-                  const keys = Object.keys(sanitized);
-                  const idx = fragment.inputs.indexOf(input);
-                  orderedParams.push(idx < keys.length ? sanitized[keys[idx]] : undefined);
-                }
-              }
-
-              try {
-                calldata = seaportIface.encodeFunctionData(fragment, orderedParams) as `0x${string}`;
-                console.log(`Client encoded via Seaport ABI (name-ordered) for ${item.purchaseId}: ${calldata.slice(0, 20)}...`);
-              } catch {
-                try {
-                  calldata = seaportIface.encodeFunctionData(fragment, orderedParams.map(structToArray)) as `0x${string}`;
-                  console.log(`Client encoded via Seaport ABI (name-ordered + array) for ${item.purchaseId}: ${calldata.slice(0, 20)}...`);
-                } catch {
-                  calldata = seaportIface.encodeFunctionData(fragment, Object.values(sanitized)) as `0x${string}`;
-                  console.log(`Client encoded via Seaport ABI (fallback) for ${item.purchaseId}: ${calldata.slice(0, 20)}...`);
-                }
-              }
-            } else {
-              console.warn(`Function ${fnName} not in Seaport ABI for ${item.purchaseId}`);
-            }
-          } catch (encErr: any) {
-            console.warn(`Client Seaport ABI encoding failed for ${item.purchaseId}:`, encErr.message?.slice(0, 200));
-          }
-          if (!calldata) continue;
-        }
-
-        if (!calldata) {
-          console.warn("Skipping item with no calldata:", item.purchaseId);
-          continue;
-        }
-
-        const itemValue = txData.value ? BigInt(txData.value) : BigInt(0);
-        console.log(`[executeBatch] Item ${item.purchaseId}: target=${txData.to}, value=${txData.value} (raw) -> ${itemValue.toString()} (BigInt), calldata length=${calldata.length}`);
-        targets.push(txData.to as `0x${string}`);
-        calldatas.push(calldata);
-        values.push(itemValue);
-        purchaseIds.push(item.purchaseId);
-      }
-
-      if (targets.length === 0) {
-        toast({ title: "No valid purchases", description: "None of the queued items had valid fulfillment data." });
-        setProgress(null);
-        isExecutingRef.current = false;
-        return;
-      }
-
       setProgress({
-        total: targets.length,
+        total: batchItems.length,
         completed: 0,
         failed: 0,
-        currentTokenId: `${targets.length} items`,
+        currentItem: `0 / ${batchItems.length}`,
         status: "executing",
       });
 
-      const hash = await batchExecute(
-        sweepId,
-        address,
-        targets,
-        calldatas,
-        values
-      );
+      let succeeded = 0;
+      let failedCount = 0;
+      let insufficientFunds = false;
 
-      setProgress(prev => prev ? { ...prev, status: "confirming" } : null);
+      for (let i = 0; i < batchItems.length; i++) {
+        const item = batchItems[i];
+        const txData = item.fulfillment?.fulfillment_data?.transaction;
 
-      const receipt = await waitForTransactionReceipt(wagmiConfig, { hash, confirmations: 1 });
-
-      if (receipt.status === "success") {
-        const purchaseEvents: { target: string; value: bigint; success: boolean }[] = [];
-        for (const log of receipt.logs) {
-          try {
-            const decoded = decodeEventLog({
-              abi: SWEEP_ESCROW_ABI,
-              data: log.data,
-              topics: log.topics,
-            });
-            if (decoded.eventName === "PurchaseExecuted") {
-              const args = decoded.args as { target: string; value: bigint; success: boolean };
-              purchaseEvents.push(args);
-            }
-          } catch {
-          }
+        if (!txData?.to || !txData?.data) {
+          console.warn(`[executeBatch] Skipping item ${item.purchaseId}: missing target or calldata`);
+          failedCount++;
+          continue;
         }
 
-        let succeeded = 0;
-        let failedCount = 0;
-        for (let i = 0; i < purchaseIds.length; i++) {
-          const event = purchaseEvents[i];
-          const itemSucceeded = event?.success === true;
-          if (itemSucceeded) {
+        setProgress(prev => prev ? {
+          ...prev,
+          currentItem: `Token #${item.tokenId} (${i + 1}/${batchItems.length})`,
+          status: "executing",
+        } : null);
+
+        try {
+          const value = txData.value ? BigInt(txData.value) : BigInt(0);
+          console.log(`[executeBatch] Sending tx ${i + 1}/${batchItems.length}: target=${txData.to}, value=${value.toString()}, tokenId=${item.tokenId}`);
+
+          const hash = await sendTransaction(wagmiConfig, {
+            to: txData.to as `0x${string}`,
+            data: txData.data as `0x${string}`,
+            value,
+          });
+
+          setProgress(prev => prev ? { ...prev, status: "confirming", currentItem: `Confirming Token #${item.tokenId}...` } : null);
+
+          const receipt = await waitForTransactionReceipt(wagmiConfig, { hash, confirmations: 1 });
+
+          if (receipt.status === "success") {
             succeeded++;
+            setProgress(prev => prev ? { ...prev, completed: succeeded } : null);
+
             try {
-              await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/${purchaseIds[i]}/complete`, {
+              await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/${item.purchaseId}/complete`, {
                 txHash: receipt.transactionHash,
                 status: "confirmed",
                 walletAddress: address,
@@ -467,55 +331,73 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
             } catch (err) {
               console.error("Failed to record purchase completion:", err);
             }
+
+            console.log(`[executeBatch] Purchase ${item.purchaseId} succeeded: ${receipt.transactionHash}`);
           } else {
             failedCount++;
-          }
-        }
+            setProgress(prev => prev ? { ...prev, failed: failedCount } : null);
+            console.warn(`[executeBatch] Purchase ${item.purchaseId} tx reverted`);
 
-        setProgress(prev => prev ? { ...prev, completed: succeeded, failed: failedCount } : null);
+            try {
+              await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/${item.purchaseId}/complete`, {
+                txHash: receipt.transactionHash,
+                status: "failed",
+                walletAddress: address,
+              });
+            } catch (err) {
+              console.error("Failed to record purchase failure:", err);
+            }
+          }
+        } catch (txErr: any) {
+          const msg = txErr?.message || String(txErr);
+          console.error(`[executeBatch] Tx error for ${item.purchaseId}:`, msg.slice(0, 300));
+
+          if (msg.includes("insufficient funds") || msg.includes("exceeds the balance")) {
+            insufficientFunds = true;
+            failedCount++;
+
+            toast({
+              title: "Insufficient wallet funds",
+              description: `Your wallet doesn't have enough APE to continue. ${succeeded} items purchased, ${batchItems.length - i - 1} remaining.`,
+              variant: "destructive",
+            });
+
+            try {
+              await apiRequest("PATCH", `/api/sweeps/${sweepId}/status`, { status: "insufficient_funds" });
+            } catch {}
+            break;
+          }
+
+          if (msg.includes("User rejected") || msg.includes("denied")) {
+            toast({
+              title: "Transaction cancelled",
+              description: `You rejected the transaction. ${succeeded} of ${batchItems.length} items purchased.`,
+            });
+            break;
+          }
+
+          failedCount++;
+          setProgress(prev => prev ? { ...prev, failed: failedCount } : null);
+        }
+      }
+
+      if (!insufficientFunds) {
         toast({
-          title: "Batch purchase complete",
+          title: failedCount > 0 && succeeded === 0 ? "All purchases failed" : "Batch purchase complete",
           description: failedCount > 0
-            ? `${succeeded} purchased, ${failedCount} failed (will be retried) out of ${batchItems.length} items.`
-            : `Successfully purchased ${succeeded} items from escrow funds with a single transaction.`,
+            ? `${succeeded} purchased, ${failedCount} failed out of ${batchItems.length} items.`
+            : `Successfully purchased ${succeeded} item${succeeded !== 1 ? 's' : ''} directly from your wallet.`,
           variant: failedCount > 0 && succeeded === 0 ? "destructive" : "default",
-        });
-      } else {
-        setProgress(prev => prev ? { ...prev, failed: batchItems.length } : null);
-        toast({
-          title: "Batch purchase failed",
-          description: "The transaction was reverted on-chain. Items remain queued for retry.",
-          variant: "destructive",
         });
       }
 
       setProgress(null);
     } catch (err: any) {
       const msg = err?.message || String(err);
-      const isRejection = msg.includes("User rejected") || msg.includes("denied");
-      const isWalletDisconnect = msg.includes("runtime.sendMessage") ||
-        msg.includes("Cannot read properties of undefined") ||
-        msg.includes("disconnected") ||
-        msg.includes("getChainId");
-      const isPreflightError = msg.includes("Sweep not found") ||
-        msg.includes("Sweep is not active") ||
-        msg.includes("Sweep owner mismatch") ||
-        msg.includes("Insufficient escrow");
-      const isSimError = msg.includes("Transaction would fail");
-
       console.error(`[executeBatch] Error:`, msg);
-
       toast({
-        title: isRejection ? "Transaction cancelled" :
-               isWalletDisconnect ? "Wallet connection lost" :
-               isPreflightError ? "Escrow check failed" :
-               isSimError ? "Transaction simulation failed" :
-               "Batch execution error",
-        description: isRejection ? "You rejected the transaction in your wallet." :
-                     isWalletDisconnect ? "Your wallet extension lost connection. Please refresh the page and try again." :
-                     isPreflightError ? msg :
-                     isSimError ? msg :
-                     msg.length > 300 ? msg.slice(0, 300) + "..." : msg,
+        title: "Execution error",
+        description: msg.length > 300 ? msg.slice(0, 300) + "..." : msg,
         variant: "destructive",
       });
       setProgress(null);
@@ -523,16 +405,16 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
       isExecutingRef.current = false;
       invalidateAll();
     }
-  }, [address, contractAddress, sweepId, batchExecute, invalidateAll, toast]);
+  }, [address, sweepId, invalidateAll, toast]);
 
   useEffect(() => {
     autoBuyRef.current = autoBuyEnabled;
   }, [autoBuyEnabled]);
 
   useEffect(() => {
-    if (!autoBuyRef.current || !purchases || purchases.length === 0 || isExecutingRef.current || !address || !contractAddress) return;
+    if (!autoBuyRef.current || !purchases || purchases.length === 0 || isExecutingRef.current || !address) return;
     executeBatch();
-  }, [purchases, address, contractAddress, executeBatch]);
+  }, [purchases, address, executeBatch]);
 
   const isOwner = address?.toLowerCase() === sweep.walletAddress.toLowerCase();
   const isRunning = !!progress;
@@ -592,13 +474,13 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
               <div className="flex items-center gap-2">
                 <Loader2 className="w-4 h-4 animate-spin text-primary" />
                 <span className="text-sm font-medium text-foreground">
-                  {progress.status === "fetching" ? "Preparing batch transaction..." :
-                   progress.status === "confirming" ? "Confirming batch transaction on-chain..." :
-                   `Signing batch purchase (${progress.total} items)...`}
+                  {progress.status === "fetching" ? "Preparing purchases..." :
+                   progress.status === "confirming" ? progress.currentItem :
+                   `Purchasing ${progress.currentItem}...`}
                 </span>
               </div>
             </div>
-            <Progress value={progress.status === "confirming" ? 75 : progress.status === "fetching" ? 25 : 50} className="h-1.5" />
+            <Progress value={progress.total > 0 ? ((progress.completed + progress.failed) / progress.total) * 100 : 0} className="h-1.5" />
             <div className="flex items-center gap-3 text-xs mt-2">
               {progress.completed > 0 && (
                 <span className="text-emerald-400">{progress.completed} bought</span>
@@ -607,7 +489,7 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
                 <span className="text-red-400">{progress.failed} failed</span>
               )}
               {progress.status === "executing" && (
-                <span className="text-muted-foreground">Approve the single transaction in your wallet to buy all items from escrow</span>
+                <span className="text-muted-foreground">Approve each transaction in your wallet</span>
               )}
             </div>
           </div>
@@ -618,7 +500,7 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
             <div className="space-y-2">
               {purchases.map((purchase) => {
                 const price = parseFloat(purchase.price);
-                const isCurrent = progress?.currentTokenId === purchase.tokenId;
+                const isCurrent = progress?.currentItem?.includes(purchase.tokenId);
                 return (
                   <div
                     key={purchase.id}
@@ -645,11 +527,11 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
             {isOwner && !isRunning && (
               <div className="mt-4 flex items-center justify-between gap-3 flex-wrap">
                 <p className="text-xs text-muted-foreground">
-                  Total: {totalCost.toFixed(4)} APE for {purchases.length} items
+                  Total: {totalCost.toFixed(4)} APE for {purchases.length} items (paid from wallet)
                 </p>
                 <Button
                   onClick={() => executeBatch()}
-                  disabled={isRunning || !contractAddress}
+                  disabled={isRunning}
                   className="gap-1.5"
                   data-testid="button-execute-all"
                 >
@@ -661,19 +543,10 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
           </>
         )}
 
-        {isOwner && !autoBuyEnabled && !isRunning && (
+        {isOwner && !autoBuyEnabled && !isRunning && hasPurchases && (
           <p className="text-xs text-muted-foreground mt-3">
-            Click "Execute All" to buy all queued items in a single transaction using your escrow deposit. Enable Auto-Buy to purchase automatically as listings are found.
+            Click "Execute All" to purchase queued items using APE directly from your wallet. Enable Auto-Buy to purchase automatically as listings are found.
           </p>
-        )}
-
-        {isOwner && !contractAddress && (
-          <div className="flex items-center gap-2 p-3 rounded-md bg-amber-500/10 border border-amber-500/20 mt-3">
-            <AlertCircle className="w-4 h-4 text-amber-400 flex-shrink-0" />
-            <p className="text-xs text-amber-400">
-              Deploy an escrow contract and deposit funds before executing purchases. Purchases are paid from your escrow balance.
-            </p>
-          </div>
         )}
       </CardContent>
     </Card>
@@ -686,32 +559,11 @@ export default function SweepDetail() {
   const { toast } = useToast();
   const id = params?.id || "";
 
-  const [contractAddress, setContractAddress] = useState<`0x${string}` | null>(null);
-
-  const { data: serverContract } = useQuery<{ contractAddress: string | null }>({
-    queryKey: ["/api/contract-address"],
-  });
-
-  useEffect(() => {
-    const stored = getStoredContractAddress();
-    if (serverContract?.contractAddress) {
-      setContractAddress(serverContract.contractAddress as `0x${string}`);
-    } else if (stored) {
-      setContractAddress(stored);
-    }
-  }, [serverContract]);
-
   const { data: sweep, isLoading } = useQuery<Sweep>({
     queryKey: ["/api/sweeps/detail", id],
     enabled: !!id,
     refetchInterval: 15000,
   });
-
-  const sweepWallet = sweep?.walletAddress;
-  const depositHook = useDeposit(contractAddress, id, address);
-  const withdrawHook = useWithdraw(contractAddress, id, address);
-  const cancelHook = useCancelEscrow(contractAddress, id, address);
-  const { balance: escrowBalance, refetch: refetchBalance } = useEscrowBalance(contractAddress, id, sweepWallet);
 
   const updateStatusMutation = useMutation({
     mutationFn: async (newStatus: string) => {
@@ -728,46 +580,6 @@ export default function SweepDetail() {
       toast({ title: "Error", description: error.message, variant: "destructive" });
     },
   });
-
-  const recordDepositMutation = useMutation({
-    mutationFn: async (txHash: string) => {
-      const res = await apiRequest("POST", `/api/sweeps/${id}/deposit`, { txHash });
-      return res.json();
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["/api/sweeps"] });
-      queryClient.invalidateQueries({ queryKey: ["/api/sweeps/detail", id] });
-      refetchBalance();
-    },
-  });
-
-  useEffect(() => {
-    if (depositHook.isSuccess && depositHook.hash) {
-      recordDepositMutation.mutate(depositHook.hash);
-      toast({
-        title: "Deposit confirmed",
-        description: "Your APE has been deposited into escrow. The sweep is now ready to activate.",
-      });
-      depositHook.reset();
-    }
-  }, [depositHook.isSuccess]);
-
-  useEffect(() => {
-    if (withdrawHook.isSuccess && withdrawHook.hash) {
-      refetchBalance();
-      toast({ title: "Withdrawal confirmed", description: "Your funds have been withdrawn from escrow." });
-      withdrawHook.reset();
-    }
-  }, [withdrawHook.isSuccess]);
-
-  useEffect(() => {
-    if (cancelHook.isSuccess && cancelHook.hash) {
-      updateStatusMutation.mutate("cancelled");
-      refetchBalance();
-      toast({ title: "Sweep cancelled", description: "Your remaining funds have been refunded from escrow." });
-      cancelHook.reset();
-    }
-  }, [cancelHook.isSuccess]);
 
   const copyAddress = (addr: string) => {
     navigator.clipboard.writeText(addr);
@@ -801,18 +613,14 @@ export default function SweepDetail() {
 
   const budget = parseFloat(sweep.totalBudget);
   const spent = parseFloat(sweep.amountSpent);
-  const progress = budget > 0 ? (spent / budget) * 100 : 0;
+  const progressPct = budget > 0 ? (spent / budget) * 100 : 0;
   const remaining = budget - spent;
   const isOwner = isConnected && address?.toLowerCase() === sweep.walletAddress.toLowerCase();
-  const canDeposit = sweep.status === "pending" && isOwner;
-  const canActivate = sweep.status === "deposited";
+  const canActivate = sweep.status === "pending" && isOwner;
   const canPause = sweep.status === "active";
-  const canResume = sweep.status === "paused";
-  const canCancel = ["pending", "deposited", "active", "paused"].includes(sweep.status) && isOwner;
-  const canWithdraw = ["deposited", "completed", "cancelled"].includes(sweep.status) && isOwner;
-  const hasContract = !!contractAddress;
-  const hasEscrowBalance = escrowBalance !== undefined && escrowBalance > BigInt(0);
-  const anyTxPending = depositHook.isPending || depositHook.isConfirming || withdrawHook.isPending || withdrawHook.isConfirming || cancelHook.isPending || cancelHook.isConfirming;
+  const canResume = sweep.status === "paused" || sweep.status === "insufficient_funds";
+  const canCancel = ["pending", "active", "paused", "insufficient_funds"].includes(sweep.status) && isOwner;
+  const anyTxPending = updateStatusMutation.isPending;
 
   return (
     <div className="max-w-2xl mx-auto pt-8 space-y-5">
@@ -852,35 +660,24 @@ export default function SweepDetail() {
             className={`${getStatusColor(sweep.status)} capitalize text-sm no-default-hover-elevate no-default-active-elevate`}
             data-testid="badge-detail-status"
           >
-            {sweep.status}
+            {sweep.status === "insufficient_funds" ? "Low Funds" : sweep.status}
           </Badge>
         </div>
       </div>
 
-      <TxStatusBanner
-        isPending={depositHook.isPending}
-        isConfirming={depositHook.isConfirming}
-        hash={depositHook.hash}
-        error={depositHook.error}
-        onReset={depositHook.reset}
-        label="deposit"
-      />
-      <TxStatusBanner
-        isPending={withdrawHook.isPending}
-        isConfirming={withdrawHook.isConfirming}
-        hash={withdrawHook.hash}
-        error={withdrawHook.error}
-        onReset={withdrawHook.reset}
-        label="withdrawal"
-      />
-      <TxStatusBanner
-        isPending={cancelHook.isPending}
-        isConfirming={cancelHook.isConfirming}
-        hash={cancelHook.hash}
-        error={cancelHook.error}
-        onReset={cancelHook.reset}
-        label="cancellation"
-      />
+      {sweep.status === "insufficient_funds" && (
+        <Card className="border-red-500/30">
+          <CardContent className="p-4 flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-red-400 flex-shrink-0 mt-0.5" />
+            <div>
+              <p className="text-sm font-medium text-red-400">Insufficient Wallet Funds</p>
+              <p className="text-xs text-muted-foreground mt-1">
+                Your wallet ran out of APE to continue purchasing. Add more APE to your wallet and resume the sweep to continue.
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       <Card className={sweep.status === "active" ? "glow-blue" : ""}>
         <CardContent className="p-5 space-y-1">
@@ -899,11 +696,11 @@ export default function SweepDetail() {
               </p>
             </div>
             <div className="text-right">
-              <p className="text-sm font-semibold text-foreground">{progress.toFixed(1)}%</p>
+              <p className="text-sm font-semibold text-foreground">{progressPct.toFixed(1)}%</p>
               <p className="text-xs text-muted-foreground">{remaining.toLocaleString(undefined, { maximumFractionDigits: 2 })} APE left</p>
             </div>
           </div>
-          <Progress value={progress} className="h-2" />
+          <Progress value={progressPct} className="h-2" />
 
           <div className="flex items-center gap-4 pt-3 text-sm flex-wrap">
             <div className="flex items-center gap-1.5 text-muted-foreground">
@@ -917,20 +714,11 @@ export default function SweepDetail() {
               </div>
             )}
           </div>
-
-          {hasContract && hasEscrowBalance && (
-            <div className="flex items-center gap-1.5 pt-2 text-sm">
-              <Shield className="w-3.5 h-3.5 text-emerald-400" />
-              <span className="text-emerald-400 font-medium" data-testid="text-escrow-balance">
-                {parseFloat(formatEther(escrowBalance)).toLocaleString(undefined, { maximumFractionDigits: 4 })} APE in escrow
-              </span>
-            </div>
-          )}
         </CardContent>
       </Card>
 
       {sweep.status === "active" && (
-        <PurchaseQueueSection sweepId={id} sweep={sweep} contractAddress={contractAddress} />
+        <PurchaseQueueSection sweepId={id} sweep={sweep} />
       )}
 
       <SweepActivitySection sweepId={id} />
@@ -955,24 +743,6 @@ export default function SweepDetail() {
             <InfoRow icon={CalendarClock} label="End" value={format(new Date(sweep.endTime), "PPp")} />
             <InfoRow icon={Timer} label="Interval" value={formatInterval(sweep.intervalMinutes)} />
             <InfoRow icon={Shield} label="Created" value={formatDistanceToNow(new Date(sweep.createdAt), { addSuffix: true })} />
-            {sweep.depositTxHash && (
-              <div className="flex items-start justify-between gap-4 py-3">
-                <div className="flex items-center gap-2 text-muted-foreground text-sm">
-                  <CheckCircle2 className="w-4 h-4 flex-shrink-0 text-emerald-400" />
-                  <span>Deposit Tx</span>
-                </div>
-                <a
-                  href={`https://apescan.io/tx/${sweep.depositTxHash}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-sm text-primary font-mono flex items-center gap-1"
-                  data-testid="link-deposit-tx"
-                >
-                  {sweep.depositTxHash.slice(0, 10)}...
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              </div>
-            )}
           </div>
         </CardContent>
       </Card>
@@ -984,39 +754,11 @@ export default function SweepDetail() {
             Actions
           </div>
 
-          {!hasContract && canDeposit && (
-            <div className="flex items-start gap-3 p-3 rounded-md bg-amber-500/10 border border-amber-500/20 mb-4">
-              <AlertCircle className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
-              <div>
-                <p className="text-sm text-amber-400 font-medium">Escrow contract not deployed</p>
-                <p className="text-xs text-muted-foreground mt-0.5">
-                  Deploy the escrow contract first from the Dashboard settings to enable on-chain deposits.
-                </p>
-              </div>
-            </div>
-          )}
-
           <div className="flex flex-wrap gap-3">
-            {canDeposit && hasContract && (
-              <Button
-                onClick={() => depositHook.deposit(sweep.totalBudget)}
-                disabled={anyTxPending}
-                className="gap-2"
-                data-testid="button-deposit"
-              >
-                {depositHook.isPending || depositHook.isConfirming ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Coins className="w-4 h-4" />
-                )}
-                {depositHook.isPending ? "Confirm in wallet..." : depositHook.isConfirming ? "Confirming..." : `Deposit ${budget} APE`}
-              </Button>
-            )}
-
             {canActivate && (
               <Button
                 onClick={() => updateStatusMutation.mutate("active")}
-                disabled={updateStatusMutation.isPending || anyTxPending}
+                disabled={anyTxPending}
                 className="gap-2"
                 data-testid="button-activate"
               >
@@ -1029,7 +771,7 @@ export default function SweepDetail() {
               <Button
                 variant="secondary"
                 onClick={() => updateStatusMutation.mutate("paused")}
-                disabled={updateStatusMutation.isPending || anyTxPending}
+                disabled={anyTxPending}
                 className="gap-2"
                 data-testid="button-pause"
               >
@@ -1041,7 +783,7 @@ export default function SweepDetail() {
             {canResume && (
               <Button
                 onClick={() => updateStatusMutation.mutate("active")}
-                disabled={updateStatusMutation.isPending || anyTxPending}
+                disabled={anyTxPending}
                 className="gap-2"
                 data-testid="button-resume"
               >
@@ -1050,59 +792,23 @@ export default function SweepDetail() {
               </Button>
             )}
 
-            {canWithdraw && hasContract && hasEscrowBalance && (
-              <Button
-                variant="secondary"
-                onClick={() => withdrawHook.withdraw()}
-                disabled={anyTxPending}
-                className="gap-2"
-                data-testid="button-withdraw"
-              >
-                {withdrawHook.isPending || withdrawHook.isConfirming ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <ArrowDownToLine className="w-4 h-4" />
-                )}
-                {withdrawHook.isPending ? "Confirm..." : "Withdraw Funds"}
-              </Button>
-            )}
-
             {canCancel && (
-              <>
-                {hasContract && hasEscrowBalance ? (
-                  <Button
-                    variant="outline"
-                    onClick={() => cancelHook.cancel()}
-                    disabled={anyTxPending}
-                    className="gap-2 text-destructive"
-                    data-testid="button-cancel-sweep"
-                  >
-                    {cancelHook.isPending || cancelHook.isConfirming ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <XCircle className="w-4 h-4" />
-                    )}
-                    {cancelHook.isPending ? "Confirm..." : "Cancel & Refund"}
-                  </Button>
-                ) : (
-                  <Button
-                    variant="outline"
-                    onClick={() => updateStatusMutation.mutate("cancelled")}
-                    disabled={updateStatusMutation.isPending || anyTxPending}
-                    className="gap-2 text-destructive"
-                    data-testid="button-cancel-sweep"
-                  >
-                    <XCircle className="w-4 h-4" />
-                    Cancel Sweep
-                  </Button>
-                )}
-              </>
+              <Button
+                variant="outline"
+                onClick={() => updateStatusMutation.mutate("cancelled")}
+                disabled={anyTxPending}
+                className="gap-2 text-destructive"
+                data-testid="button-cancel-sweep"
+              >
+                <XCircle className="w-4 h-4" />
+                Cancel Sweep
+              </Button>
             )}
           </div>
 
-          {canDeposit && hasContract && (
+          {canActivate && (
             <p className="text-xs text-muted-foreground mt-3">
-              Depositing will send {budget} APE from your wallet to the escrow smart contract on ApeChain. You can withdraw unspent funds anytime.
+              Activating will start the sweep engine scanning for eligible listings. Purchases will be paid directly from your connected wallet.
             </p>
           )}
         </CardContent>
