@@ -235,6 +235,7 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
   const [autoBuyEnabled, setAutoBuyEnabled] = useState(false);
   const autoBuyRef = useRef(false);
   const isExecutingRef = useRef(false);
+  const lastAutoBuyIdsRef = useRef<string>("");
 
   const { data: purchases, isLoading } = useQuery<SweepPurchase[]>({
     queryKey: ["/api/sweeps", sweepId, "purchases"],
@@ -455,12 +456,12 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
 
   useEffect(() => {
     autoBuyRef.current = autoBuyEnabled;
-  }, [autoBuyEnabled]);
-
-  useEffect(() => {
-    if (!autoBuyRef.current || !purchases || purchases.length === 0 || isExecutingRef.current || !address) return;
+    if (!autoBuyEnabled || !purchases || purchases.length === 0 || isExecutingRef.current || !address) return;
+    const currentIds = purchases.map(p => p.id).sort().join(",");
+    if (currentIds === lastAutoBuyIdsRef.current) return;
+    lastAutoBuyIdsRef.current = currentIds;
     executeBatch();
-  }, [purchases, address, executeBatch]);
+  }, [autoBuyEnabled, purchases, address, executeBatch]);
 
   const isOwner = address?.toLowerCase() === sweep.walletAddress.toLowerCase();
   const isRunning = !!progress;
@@ -496,7 +497,10 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
                 <span className="text-xs text-muted-foreground">Auto-Buy</span>
                 <Switch
                   checked={autoBuyEnabled}
-                  onCheckedChange={setAutoBuyEnabled}
+                  onCheckedChange={(val) => {
+                    if (!val) lastAutoBuyIdsRef.current = "";
+                    setAutoBuyEnabled(val);
+                  }}
                   disabled={isRunning}
                   data-testid="switch-auto-buy"
                 />

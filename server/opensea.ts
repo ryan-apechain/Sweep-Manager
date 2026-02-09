@@ -203,11 +203,63 @@ export function constructBatchSeaportTransaction(
     let totalValue = BigInt(0);
 
     for (const resp of fulfillmentResponses) {
-      const orders = resp.fulfillment?.fulfillment_data?.orders;
-      const txn = resp.fulfillment?.fulfillment_data?.transaction;
+      const fulfillmentData = resp.fulfillment?.fulfillment_data;
+      const topKeys = Object.keys(resp.fulfillment || {});
+      const fdKeys = Object.keys(fulfillmentData || {});
+      log(`[batch-seaport] Purchase ${resp.purchaseId}: top-level keys=${JSON.stringify(topKeys)}, fulfillment_data keys=${JSON.stringify(fdKeys)}`, "opensea");
+
+      const orders = fulfillmentData?.orders;
+      const txn = fulfillmentData?.transaction;
 
       if (!orders || orders.length === 0) {
-        log(`[batch-seaport] No orders array in fulfillment for purchase ${resp.purchaseId}`, "opensea");
+        const inputData = txn?.input_data;
+        log(`[batch-seaport] No orders array for purchase ${resp.purchaseId}, checking input_data. Keys: ${JSON.stringify(Object.keys(inputData || {}))}, fn=${txn?.function?.slice(0, 60) || 'none'}`, "opensea");
+        
+        let extractedOrder: any = null;
+        
+        if (inputData?.order?.parameters?.offer && inputData?.order?.parameters?.consideration) {
+          extractedOrder = inputData.order;
+          log(`[batch-seaport] Found full order struct in input_data.order`, "opensea");
+        } else if (inputData?.parameters?.offer && inputData?.parameters?.consideration && inputData?.parameters?.offerer) {
+          extractedOrder = { parameters: inputData.parameters, signature: inputData.signature || "0x", extraData: inputData.extraData || "0x" };
+          log(`[batch-seaport] Found full order params in input_data.parameters`, "opensea");
+        }
+        
+        if (extractedOrder) {
+          const params = extractedOrder.parameters;
+          if (!params.offer || !params.consideration || !params.offerer || params.orderType === undefined) {
+            log(`[batch-seaport] Extracted order missing required fields for purchase ${resp.purchaseId}, falling back`, "opensea");
+            return null;
+          }
+
+          const signature = extractedOrder.signature || inputData?.signature || "0x";
+          const syntheticOrder = { 
+            parameters: params, 
+            signature, 
+            extraData: extractedOrder.extraData || "0x" 
+          };
+          
+          const txTo = txn?.to;
+          if (!txTo) {
+            log(`[batch-seaport] No target address for purchase ${resp.purchaseId}`, "opensea");
+            return null;
+          }
+
+          if (seaportAddress === null) {
+            seaportAddress = txTo;
+          } else if (seaportAddress.toLowerCase() !== txTo.toLowerCase()) {
+            log(`[batch-seaport] Mixed Seaport addresses: ${seaportAddress} vs ${txTo}`, "opensea");
+            return null;
+          }
+
+          const txValue = txn?.value ? BigInt(txn.value) : BigInt(0);
+          totalValue += txValue;
+          orderMap.push({ purchaseId: resp.purchaseId, orderCount: 1 });
+          allOrders.push(syntheticOrder);
+          continue;
+        }
+        
+        log(`[batch-seaport] Cannot extract order data for purchase ${resp.purchaseId}, falling back to individual`, "opensea");
         return null;
       }
 
@@ -372,9 +424,11 @@ export async function getFulfillmentData(
     }
 
     const data = await res.json();
+    const fdKeys = Object.keys(data?.fulfillment_data || {});
+    const hasOrders = !!(data?.fulfillment_data?.orders?.length);
     const txn = data?.fulfillment_data?.transaction;
     if (txn) {
-      log(`Fulfillment OK for ${orderHash}: to=${txn.to}, hasData=${!!txn.data}, hasInputData=${!!txn.input_data}, fn=${(txn.function as string)?.slice(0, 80) || 'none'}, value=${txn.value}`, "opensea");
+      log(`Fulfillment OK for ${orderHash}: to=${txn.to}, hasData=${!!txn.data}, hasInputData=${!!txn.input_data}, fn=${(txn.function as string)?.slice(0, 80) || 'none'}, value=${txn.value}, fdKeys=${JSON.stringify(fdKeys)}, hasOrders=${hasOrders}, ordersCount=${data?.fulfillment_data?.orders?.length || 0}`, "opensea");
 
       if (!txn.data && txn.input_data && txn.function) {
         log(`[fulfillment] No pre-encoded data, encoding from input_data + function signature`, "opensea");
