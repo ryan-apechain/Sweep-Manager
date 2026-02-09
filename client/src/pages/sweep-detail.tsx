@@ -347,9 +347,19 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
             const { Interface } = await import('ethers');
             const fnSig = txData.function as string;
             const fnName = fnSig.match(/^(\w+)\s*\(/)?.[1] || fnSig;
-            const sanitized = sanitizeValues(txData.input_data);
+            const inputData = { ...txData.input_data };
 
-            const seaportIface = new Interface(SEAPORT_ABI as any[]);
+            if (address && contractAddress) {
+              const recipientKey = Object.keys(inputData).find(k => k.toLowerCase() === 'recipient');
+              if (recipientKey && inputData[recipientKey]?.toLowerCase() === contractAddress.toLowerCase()) {
+                console.log(`[executeBatch] Client modifying recipient: ${inputData[recipientKey]} -> ${address}`);
+                inputData[recipientKey] = address;
+              }
+            }
+
+            const sanitized = sanitizeValues(inputData);
+
+            const seaportIface = new Interface(SEAPORT_ABI as unknown as any[]);
             const fragment = seaportIface.getFunction(fnName);
             if (fragment) {
               const orderedParams: any[] = [];

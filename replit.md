@@ -48,9 +48,10 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 3. Two execution modes:
    - **Execute All**: User clicks once, client batch-fetches fulfillment data from server, then calls `batchExecutePurchases` on the escrow contract — all items purchased in a single transaction with one wallet signature, using escrowed funds
    - **Auto-Buy**: Toggle on the sweep detail page. When enabled, client auto-executes any new queued purchases as the engine finds them (polling every 5s), using the same batch escrow transaction approach
-4. Flow: server gets OpenSea fulfillment data for all queued items → client builds arrays of (target, calldata, value) → client calls escrow `batchExecutePurchases` → single wallet signature → escrow contract forwards each Seaport call with escrowed funds → server records results
+4. Flow: server gets OpenSea fulfillment data (using escrow contract as fulfiller for zone validation) → modifies recipient to user wallet → encodes calldata via Seaport ABI → client builds arrays of (target, calldata, value) → client calls escrow `batchExecutePurchases` → single wallet signature → escrow contract forwards each Seaport call with escrowed funds → server records results
 5. Purchases are paid from escrow deposits, not directly from the wallet
-6. On confirmation, server updates sweep progress (items acquired, amount spent)
+6. **Fulfiller Strategy**: OpenSea fulfillment API is called with escrow contract address as the fulfiller (since escrow is msg.sender when calling Seaport). The `recipient` parameter in the Seaport calldata is then modified to the user's wallet address so NFTs go directly to the user.
+7. On confirmation, server updates sweep progress (items acquired, amount spent)
 
 ## Smart Contract
 - **SweepEscrow.sol**: Holds APE deposits per sweep, tracks owner/balance/totalDeposited/active
@@ -92,8 +93,8 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 - `ESCROW_CONTRACT_ADDRESS` - (optional) Pre-deployed escrow contract address
 
 ## Recent Changes
+- 2026-02-09: Fixed fulfiller address for OpenSea API - now uses escrow contract as fulfiller (for Seaport zone validation), then modifies recipient to user wallet in calldata
 - 2026-02-09: Fixed Seaport calldata encoding - replaced raw function signature parsing with proper Seaport 1.6 ABI encoding using ethers.Interface with name-ordered parameters
-- 2026-02-09: Changed fulfiller address to user wallet (NFTs go directly to wallet, escrow pays from balance)
 - 2026-02-09: Enhanced escrow contract with ERC721/ERC1155 receiver callbacks, NFT forwarding, and receive() fallback
 - 2026-02-08: Redesigned purchase execution to use escrow contract's batchExecutePurchases - single signature buys all items using escrowed funds
 - 2026-02-08: Added automated sweep engine with OpenSea API v2 integration

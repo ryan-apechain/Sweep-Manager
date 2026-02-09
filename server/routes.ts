@@ -9,7 +9,7 @@ import { getFulfillmentData } from "./opensea";
 import { ethers } from "ethers";
 import { SEAPORT_ABI } from "./seaport-abi";
 
-const seaportInterface = new ethers.Interface(SEAPORT_ABI as any[]);
+const seaportInterface = new ethers.Interface(SEAPORT_ABI as unknown as any[]);
 
 function sanitizeInputData(value: any): any {
   if (value === null || value === undefined) return value;
@@ -240,10 +240,14 @@ export async function registerRoutes(
         return res.status(404).json({ message: "Purchase not found or already processed" });
       }
 
+      const escrowAddress = clientContract || process.env.ESCROW_CONTRACT_ADDRESS || null;
+      const fulfillerForOpenSea = escrowAddress || walletAddress;
+      console.log(`[fulfill] Using fulfiller: ${fulfillerForOpenSea} (escrow is msg.sender for zone validation)`);
+
       const fulfillment = await getFulfillmentData(
         purchase.orderHash,
         purchase.protocolAddress || "",
-        walletAddress
+        fulfillerForOpenSea
       );
 
       if (!fulfillment) {
@@ -252,8 +256,18 @@ export async function registerRoutes(
       }
 
       const txn = fulfillment?.fulfillment_data?.transaction;
-      if (txn && !txn.data && txn.input_data && txn.function) {
-        console.log(`[fulfill] No txn.data, attempting encode. fn=${(txn.function as string).slice(0, 80)}, input_data keys=${JSON.stringify(Object.keys(txn.input_data))}`);
+
+      if (txn?.input_data && escrowAddress && walletAddress.toLowerCase() !== escrowAddress.toLowerCase()) {
+        const recipientKey = Object.keys(txn.input_data).find((k: string) => k.toLowerCase() === 'recipient');
+        if (recipientKey) {
+          const oldRecipient = txn.input_data[recipientKey];
+          txn.input_data[recipientKey] = walletAddress;
+          console.log(`[fulfill] Modified recipient: ${oldRecipient} -> ${walletAddress}`);
+        }
+      }
+
+      if (txn && txn.input_data && txn.function) {
+        console.log(`[fulfill] Encoding calldata. fn=${(txn.function as string).slice(0, 80)}, input_data keys=${JSON.stringify(Object.keys(txn.input_data))}`);
         const encoded = tryEncodeCalldata(txn.function as string, txn.input_data);
         if (encoded) {
           txn.data = encoded;
@@ -325,8 +339,8 @@ export async function registerRoutes(
         try {
           console.log(`[batch-fulfill] Fetching fulfillment for purchase ${purchase.id}, orderHash=${purchase.orderHash}, protocolAddress=${purchase.protocolAddress}`);
 
-          const fulfillerForOpenSea = walletAddress;
-          console.log(`[batch-fulfill] Using fulfiller: ${fulfillerForOpenSea} (wallet receives NFTs, escrow pays from balance)`);
+          const fulfillerForOpenSea = escrowAddress || walletAddress;
+          console.log(`[batch-fulfill] Using fulfiller: ${fulfillerForOpenSea} (escrow is msg.sender for Seaport zone validation, recipient will be set to ${walletAddress})`);
 
           const fulfillment = await getFulfillmentData(
             purchase.orderHash,
@@ -349,15 +363,26 @@ export async function registerRoutes(
             continue;
           }
 
-          let encodedData = txn.data;
-          if (!encodedData && txn.input_data && txn.function) {
-            console.log(`[batch-fulfill] No txn.data for purchase ${purchase.id}, attempting encode. fn=${(txn.function as string).slice(0, 80)}, input_data keys=${JSON.stringify(Object.keys(txn.input_data))}`);
+          if (txn.input_data && escrowAddress && walletAddress.toLowerCase() !== escrowAddress.toLowerCase()) {
+            const recipientKey = Object.keys(txn.input_data).find(k => k.toLowerCase() === 'recipient');
+            if (recipientKey) {
+              const oldRecipient = txn.input_data[recipientKey];
+              txn.input_data[recipientKey] = walletAddress;
+              console.log(`[batch-fulfill] Modified recipient in input_data: ${oldRecipient} -> ${walletAddress} (NFTs go to user wallet)`);
+            }
+          }
+
+          let encodedData = null;
+          if (txn.input_data && txn.function) {
+            console.log(`[batch-fulfill] Encoding calldata for purchase ${purchase.id}. fn=${(txn.function as string).slice(0, 80)}, input_data keys=${JSON.stringify(Object.keys(txn.input_data))}`);
             encodedData = tryEncodeCalldata(txn.function as string, txn.input_data);
             if (encodedData) {
               console.log(`[batch-fulfill] Encoded calldata for purchase ${purchase.id} (${encodedData.slice(0, 20)}...)`);
             } else {
               console.log(`[batch-fulfill] Server encoding failed for purchase ${purchase.id}, passing raw input_data to client`);
             }
+          } else if (txn.data) {
+            encodedData = txn.data;
           }
 
           if (txn.to) {
