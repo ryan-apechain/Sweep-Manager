@@ -226,14 +226,16 @@ interface ExecutionProgress {
   status: ExecutionStatus;
 }
 
-type SpreadStatus = "idle" | "waiting" | "buying" | "confirming" | "paused";
+type SpreadStatus = "idle" | "waiting" | "buying" | "fetching" | "confirming" | "paused";
 interface SpreadState {
   status: SpreadStatus;
   total: number;
   completed: number;
   failed: number;
-  currentIndex: number;
-  currentTokenId: string;
+  currentChunk: number;
+  totalChunks: number;
+  chunkSize: number;
+  chunkTokenIds: string[];
   secondsRemaining: number;
   intervalSeconds: number;
 }
@@ -255,6 +257,7 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
   const lastAutoBuyIdsRef = useRef<string>("");
 
   const [spreadState, setSpreadState] = useState<SpreadState | null>(null);
+  const [spreadBatchSize, setSpreadBatchSize] = useState(1);
   const spreadActiveRef = useRef(false);
   const spreadTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const spreadResolveRef = useRef<(() => void) | null>(null);
@@ -328,7 +331,7 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
     if (!address) return "failed";
 
     try {
-      setSpreadState(prev => prev ? { ...prev, status: "buying", currentTokenId: purchase.tokenId } : null);
+      setSpreadState(prev => prev ? { ...prev, status: "buying", chunkTokenIds: [purchase.tokenId] } : null);
 
       const res = await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/${purchase.id}/fulfill`, {
         walletAddress: address,
@@ -368,65 +371,197 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
     }
   }, [address, sweepId, recordPurchaseResults]);
 
+  const handleTxError = useCallback((msg: string, itemCount: number) => {
+    if (msg.includes("insufficient funds") || msg.includes("exceeds the balance")) {
+      toast({
+        title: "Insufficient wallet funds",
+        description: `Your wallet doesn't have enough APE to purchase ${itemCount} items.`,
+        variant: "destructive",
+      });
+      apiRequest("PATCH", `/api/sweeps/${sweepId}/status`, { status: "insufficient_funds" }).catch(() => {});
+    } else if (msg.includes("User rejected") || msg.includes("denied")) {
+      toast({
+        title: "Transaction cancelled",
+        description: "You rejected the transaction. No items were purchased.",
+      });
+    } else {
+      toast({
+        title: "Transaction failed",
+        description: msg.length > 200 ? msg.slice(0, 200) + "..." : msg,
+        variant: "destructive",
+      });
+    }
+  }, [sweepId, toast]);
+
   const startSpreadBuy = useCallback(async () => {
     if (!address || !purchases || purchases.length === 0 || isExecutingRef.current) return;
     isExecutingRef.current = true;
     spreadActiveRef.current = true;
 
     const intervalSec = Math.max(sweep.intervalMinutes * 60, 10);
+    const batchSize = spreadBatchSize;
     const purchaseList = [...purchases];
 
+    const chunks: typeof purchaseList[] = [];
+    for (let i = 0; i < purchaseList.length; i += batchSize) {
+      chunks.push(purchaseList.slice(i, i + batchSize));
+    }
+
     setSpreadState({
-      status: "buying",
+      status: batchSize > 1 ? "fetching" : "buying",
       total: purchaseList.length,
       completed: 0,
       failed: 0,
-      currentIndex: 0,
-      currentTokenId: purchaseList[0].tokenId,
+      currentChunk: 0,
+      totalChunks: chunks.length,
+      chunkSize: batchSize,
+      chunkTokenIds: chunks[0].map(p => p.tokenId),
       secondsRemaining: 0,
       intervalSeconds: intervalSec,
     });
 
-    for (let i = 0; i < purchaseList.length; i++) {
+    for (let ci = 0; ci < chunks.length; ci++) {
       if (!spreadActiveRef.current) break;
 
-      const purchase = purchaseList[i];
+      const chunk = chunks[ci];
+      const tokenIds = chunk.map(p => p.tokenId);
+
       setSpreadState(prev => prev ? {
         ...prev,
-        currentIndex: i,
-        currentTokenId: purchase.tokenId,
-        status: "buying",
+        currentChunk: ci,
+        chunkTokenIds: tokenIds,
+        status: chunk.length > 1 ? "fetching" : "buying",
         secondsRemaining: 0,
       } : null);
 
-      const result = await executeSinglePurchase(purchase);
+      let chunkSucceeded = 0;
+      let chunkFailed = 0;
+      let shouldBreak = false;
 
-      if (result === "cancelled") {
-        toast({
-          title: "Spread Buy stopped",
-          description: `Transaction rejected. ${i} of ${purchaseList.length} items purchased.`,
-        });
-        break;
+      if (chunk.length === 1) {
+        const result = await executeSinglePurchase(chunk[0]);
+
+        if (result === "cancelled") {
+          toast({
+            title: "Spread Buy stopped",
+            description: `Transaction rejected.`,
+          });
+          shouldBreak = true;
+        } else if (result === "insufficient_funds") {
+          toast({
+            title: "Insufficient wallet funds",
+            description: `Wallet ran out of APE.`,
+            variant: "destructive",
+          });
+          shouldBreak = true;
+        } else {
+          chunkSucceeded = result === "confirmed" ? 1 : 0;
+          chunkFailed = result === "failed" ? 1 : 0;
+        }
+      } else {
+        try {
+          const res = await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/batch-fulfill`, {
+            walletAddress: address,
+            purchaseIds: chunk.map(p => p.id),
+          });
+          const data = await res.json();
+          const items: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment?: any }> = data?.items || [];
+          const mode: string = data?.mode || "individual";
+          const batchTransaction = data?.batchTransaction;
+
+          if (items.length === 0) {
+            chunkFailed = chunk.length;
+          } else if (mode === "batch" && batchTransaction) {
+            setSpreadState(prev => prev ? { ...prev, status: "buying" } : null);
+
+            try {
+              const hash = await sendTransaction(wagmiConfig, {
+                to: batchTransaction.to as `0x${string}`,
+                data: batchTransaction.data as `0x${string}`,
+                value: BigInt(batchTransaction.value),
+              });
+
+              setSpreadState(prev => prev ? { ...prev, status: "confirming" } : null);
+              const receipt = await waitForTransactionReceipt(wagmiConfig, { hash, confirmations: 1 });
+
+              if (receipt.status === "success") {
+                chunkSucceeded = items.length;
+                await recordPurchaseResults(items, receipt.transactionHash, "confirmed");
+              } else {
+                chunkFailed = items.length;
+                await recordPurchaseResults(items, receipt.transactionHash, "failed");
+              }
+            } catch (txErr: any) {
+              const msg = txErr?.message || String(txErr);
+              if (msg.includes("insufficient funds") || msg.includes("exceeds the balance")) {
+                handleTxError(msg, items.length);
+                shouldBreak = true;
+              } else if (msg.includes("User rejected") || msg.includes("denied")) {
+                toast({ title: "Transaction cancelled", description: "You rejected the transaction." });
+                shouldBreak = true;
+              } else {
+                chunkFailed = items.length;
+              }
+            }
+          } else {
+            setSpreadState(prev => prev ? { ...prev, status: "buying" } : null);
+
+            for (const item of items) {
+              if (!spreadActiveRef.current) break;
+              const txData = item.fulfillment?.fulfillment_data?.transaction;
+              if (!txData?.to || !txData?.data) { chunkFailed++; continue; }
+
+              try {
+                const hash = await sendTransaction(wagmiConfig, {
+                  to: txData.to as `0x${string}`,
+                  data: txData.data as `0x${string}`,
+                  value: txData.value ? BigInt(txData.value) : BigInt(0),
+                });
+
+                setSpreadState(prev => prev ? { ...prev, status: "confirming" } : null);
+                const receipt = await waitForTransactionReceipt(wagmiConfig, { hash, confirmations: 1 });
+
+                if (receipt.status === "success") {
+                  chunkSucceeded++;
+                  await recordPurchaseResults([item], receipt.transactionHash, "confirmed");
+                } else {
+                  chunkFailed++;
+                  await recordPurchaseResults([item], receipt.transactionHash, "failed");
+                }
+                setSpreadState(prev => prev ? { ...prev, status: "buying" } : null);
+              } catch (txErr: any) {
+                const msg = txErr?.message || String(txErr);
+                if (msg.includes("insufficient funds") || msg.includes("exceeds the balance")) {
+                  handleTxError(msg, items.length);
+                  shouldBreak = true;
+                  break;
+                }
+                if (msg.includes("User rejected") || msg.includes("denied")) {
+                  toast({ title: "Transaction cancelled", description: "You rejected the transaction." });
+                  shouldBreak = true;
+                  break;
+                }
+                chunkFailed++;
+              }
+            }
+          }
+        } catch (err: any) {
+          console.error("[spreadBuy] Batch fulfill error:", err.message);
+          chunkFailed = chunk.length;
+        }
       }
 
-      if (result === "insufficient_funds") {
-        toast({
-          title: "Insufficient wallet funds",
-          description: `Wallet ran out of APE after ${i} purchases.`,
-          variant: "destructive",
-        });
-        break;
-      }
+      if (shouldBreak) break;
 
       setSpreadState(prev => prev ? {
         ...prev,
-        completed: result === "confirmed" ? prev.completed + 1 : prev.completed,
-        failed: result === "failed" ? prev.failed + 1 : prev.failed,
+        completed: prev.completed + chunkSucceeded,
+        failed: prev.failed + chunkFailed,
       } : null);
 
       invalidateAll();
 
-      if (i < purchaseList.length - 1 && spreadActiveRef.current) {
+      if (ci < chunks.length - 1 && spreadActiveRef.current) {
         setSpreadState(prev => prev ? {
           ...prev,
           status: "waiting",
@@ -459,7 +594,7 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
     setSpreadState(prev => {
       if (prev && finalState) {
         const totalDone = prev.completed + prev.failed;
-        if (totalDone === prev.total) {
+        if (totalDone > 0) {
           toast({
             title: prev.failed > 0 && prev.completed === 0 ? "All purchases failed" : "Spread Buy complete",
             description: prev.failed > 0
@@ -473,29 +608,7 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
     });
 
     invalidateAll();
-  }, [address, purchases, sweep.intervalMinutes, executeSinglePurchase, invalidateAll, toast]);
-
-  const handleTxError = useCallback((msg: string, itemCount: number) => {
-    if (msg.includes("insufficient funds") || msg.includes("exceeds the balance")) {
-      toast({
-        title: "Insufficient wallet funds",
-        description: `Your wallet doesn't have enough APE to purchase ${itemCount} items.`,
-        variant: "destructive",
-      });
-      apiRequest("PATCH", `/api/sweeps/${sweepId}/status`, { status: "insufficient_funds" }).catch(() => {});
-    } else if (msg.includes("User rejected") || msg.includes("denied")) {
-      toast({
-        title: "Transaction cancelled",
-        description: "You rejected the transaction. No items were purchased.",
-      });
-    } else {
-      toast({
-        title: "Transaction failed",
-        description: msg.length > 200 ? msg.slice(0, 200) + "..." : msg,
-        variant: "destructive",
-      });
-    }
-  }, [sweepId, toast]);
+  }, [address, purchases, sweep.intervalMinutes, spreadBatchSize, sweepId, executeSinglePurchase, invalidateAll, toast, recordPurchaseResults, handleTxError]);
 
   const executeBatch = useCallback(async () => {
     if (!address || isExecutingRef.current) return;
@@ -760,10 +873,14 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
                 )}
                 <span className="text-sm font-medium text-foreground">
                   {spreadState.status === "waiting"
-                    ? `Next purchase in ${formatCountdown(spreadState.secondsRemaining)}`
+                    ? `Next batch in ${formatCountdown(spreadState.secondsRemaining)}`
+                    : spreadState.status === "fetching"
+                    ? `Preparing ${spreadState.chunkTokenIds.length} items...`
                     : spreadState.status === "confirming"
-                    ? `Confirming Token #${spreadState.currentTokenId}...`
-                    : `Purchasing Token #${spreadState.currentTokenId}...`}
+                    ? `Confirming ${spreadState.chunkTokenIds.length > 1 ? `${spreadState.chunkTokenIds.length} items` : `Token #${spreadState.chunkTokenIds[0]}`}...`
+                    : spreadState.chunkTokenIds.length > 1
+                    ? `Purchasing ${spreadState.chunkTokenIds.length} items (batch ${spreadState.currentChunk + 1}/${spreadState.totalChunks})...`
+                    : `Purchasing Token #${spreadState.chunkTokenIds[0]}...`}
                 </span>
               </div>
               <Button
@@ -783,7 +900,7 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
             />
             <div className="flex items-center gap-3 text-xs mt-2 flex-wrap">
               <span className="text-muted-foreground">
-                {spreadState.currentIndex + 1} of {spreadState.total}
+                Batch {spreadState.currentChunk + 1} of {spreadState.totalChunks} ({spreadState.completed + spreadState.failed}/{spreadState.total} items)
               </span>
               {spreadState.completed > 0 && (
                 <span className="text-emerald-400">{spreadState.completed} bought</span>
@@ -792,7 +909,7 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
                 <span className="text-red-400">{spreadState.failed} failed</span>
               )}
               <span className="text-violet-400">
-                {formatInterval(sweep.intervalMinutes)} between purchases
+                {formatInterval(sweep.intervalMinutes)} between batches
               </span>
             </div>
           </div>
@@ -804,17 +921,19 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
               {purchases.map((purchase, idx) => {
                 const price = parseFloat(purchase.price);
                 const isBatchCurrent = progress?.currentItem?.includes(purchase.tokenId);
-                const isSpreadCurrent = spreadState?.currentTokenId === purchase.tokenId && spreadState?.status !== "waiting";
-                const isSpreadDone = spreadState && idx < spreadState.currentIndex;
-                const isSpreadWaiting = spreadState?.status === "waiting" && idx === spreadState.currentIndex;
-                const isCurrent = isBatchCurrent || isSpreadCurrent;
+                const chunkStart = spreadState ? spreadState.currentChunk * spreadState.chunkSize : 0;
+                const chunkEnd = spreadState ? chunkStart + spreadState.chunkSize : 0;
+                const isInCurrentChunk = spreadState && idx >= chunkStart && idx < chunkEnd && spreadState.status !== "waiting";
+                const isSpreadDone = spreadState && idx < chunkStart;
+                const isUpNext = spreadState?.status === "waiting" && idx >= chunkStart && idx < chunkEnd;
+                const isCurrent = isBatchCurrent || isInCurrentChunk;
                 return (
                   <div
                     key={purchase.id}
                     className={`flex items-center justify-between gap-3 p-3 rounded-md ${
                       isCurrent ? "bg-primary/10 border border-primary/20" :
                       isSpreadDone ? "bg-emerald-500/5 border border-emerald-500/10" :
-                      isSpreadWaiting ? "bg-violet-500/5 border border-violet-500/10" :
+                      isUpNext ? "bg-violet-500/5 border border-violet-500/10" :
                       "bg-muted/30"
                     }`}
                     data-testid={`purchase-item-${purchase.id}`}
@@ -829,7 +948,8 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
                     </div>
                     {isCurrent && (
                       <Badge variant="outline" className="no-default-hover-elevate no-default-active-elevate text-xs bg-primary/10 text-primary border-primary/20">
-                        {(progress?.status === "confirming" || spreadState?.status === "confirming") ? "Confirming" : "Signing"}
+                        {(progress?.status === "confirming" || spreadState?.status === "confirming") ? "Confirming" :
+                         spreadState?.status === "fetching" ? "Preparing" : "Signing"}
                       </Badge>
                     )}
                     {isSpreadDone && (
@@ -837,7 +957,7 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
                         Done
                       </Badge>
                     )}
-                    {isSpreadWaiting && (
+                    {isUpNext && (
                       <Badge variant="outline" className="no-default-hover-elevate no-default-active-elevate text-xs bg-violet-500/10 text-violet-400 border-violet-500/20">
                         Up Next
                       </Badge>
@@ -854,16 +974,31 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
                     Total: {totalCost.toFixed(4)} APE for {purchases.length} items (paid from wallet)
                   </p>
                   <div className="flex items-center gap-2 flex-wrap">
-                    <Button
-                      variant="outline"
-                      onClick={() => startSpreadBuy()}
-                      disabled={isRunning}
-                      className="gap-1.5"
-                      data-testid="button-spread-buy"
-                    >
-                      <Timer className="w-4 h-4" />
-                      Spread Buy
-                    </Button>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        variant="outline"
+                        onClick={() => startSpreadBuy()}
+                        disabled={isRunning}
+                        className="gap-1.5 rounded-r-none border-r-0"
+                        data-testid="button-spread-buy"
+                      >
+                        <Timer className="w-4 h-4" />
+                        Spread Buy
+                      </Button>
+                      <select
+                        value={spreadBatchSize}
+                        onChange={(e) => setSpreadBatchSize(Number(e.target.value))}
+                        disabled={isRunning}
+                        className="min-h-9 rounded-md rounded-l-none border border-input bg-background px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                        data-testid="select-spread-batch-size"
+                      >
+                        <option value={1}>1 at a time</option>
+                        <option value={2}>2 at a time</option>
+                        <option value={3}>3 at a time</option>
+                        <option value={5}>5 at a time</option>
+                        <option value={10}>10 at a time</option>
+                      </select>
+                    </div>
                     <Button
                       onClick={() => executeBatch()}
                       disabled={isRunning}
@@ -882,7 +1017,7 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
 
         {isOwner && !autoBuyEnabled && !isRunning && hasPurchases && (
           <p className="text-xs text-muted-foreground mt-3">
-            <strong>Execute All</strong> buys everything in one transaction. <strong>Spread Buy</strong> purchases one item every {formatInterval(sweep.intervalMinutes)}, spreading buys over time. Each purchase requires a wallet signature.
+            <strong>Execute All</strong> buys everything in one transaction. <strong>Spread Buy</strong> purchases items in batches every {formatInterval(sweep.intervalMinutes)} — select how many per batch. Multi-item batches use a single wallet signature per batch.
           </p>
         )}
       </CardContent>

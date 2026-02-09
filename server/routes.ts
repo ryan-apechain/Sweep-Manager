@@ -175,12 +175,17 @@ export async function registerRoutes(
         return res.json({ items: [] });
       }
 
+      const requestedIds: string[] | undefined = req.body.purchaseIds;
+      const filteredByIds = requestedIds && requestedIds.length > 0
+        ? allPurchases.filter(p => requestedIds.includes(p.id))
+        : allPurchases;
+
       const maxQty = sweep.maxQuantity || Infinity;
       const remainingSlots = Math.max(0, maxQty - sweep.itemsAcquired);
       const remainingBudget = parseFloat(sweep.totalBudget) - parseFloat(sweep.amountSpent);
       let budgetUsed = 0;
       const budgetLimited: typeof allPurchases = [];
-      for (const p of allPurchases) {
+      for (const p of filteredByIds) {
         if (budgetLimited.length >= remainingSlots) break;
         const price = parseFloat(p.price);
         if (budgetUsed + price > remainingBudget) break;
