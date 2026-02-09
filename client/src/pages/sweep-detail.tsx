@@ -226,6 +226,23 @@ interface ExecutionProgress {
   status: ExecutionStatus;
 }
 
+type SpreadStatus = "idle" | "waiting" | "buying" | "confirming" | "paused";
+interface SpreadState {
+  status: SpreadStatus;
+  total: number;
+  completed: number;
+  failed: number;
+  currentIndex: number;
+  currentTokenId: string;
+  secondsRemaining: number;
+  intervalSeconds: number;
+}
+
+function formatCountdown(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
 
 function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Sweep }) {
   const { address } = useAccount();
@@ -236,6 +253,11 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
   const autoBuyRef = useRef(false);
   const isExecutingRef = useRef(false);
   const lastAutoBuyIdsRef = useRef<string>("");
+
+  const [spreadState, setSpreadState] = useState<SpreadState | null>(null);
+  const spreadActiveRef = useRef(false);
+  const spreadTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const spreadResolveRef = useRef<(() => void) | null>(null);
 
   const { data: purchases, isLoading } = useQuery<SweepPurchase[]>({
     queryKey: ["/api/sweeps", sweepId, "purchases"],
@@ -270,6 +292,188 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
       }
     }
   }, [sweepId, address]);
+
+  const stopSpreadBuy = useCallback(() => {
+    spreadActiveRef.current = false;
+    if (spreadTimerRef.current) {
+      clearInterval(spreadTimerRef.current);
+      spreadTimerRef.current = null;
+    }
+    if (spreadResolveRef.current) {
+      spreadResolveRef.current();
+      spreadResolveRef.current = null;
+    }
+    setSpreadState(prev => {
+      if (prev && prev.completed > 0) {
+        toast({
+          title: "Spread Buy stopped",
+          description: `${prev.completed} of ${prev.total} items purchased before stopping.`,
+        });
+      }
+      return null;
+    });
+    isExecutingRef.current = false;
+    invalidateAll();
+  }, [invalidateAll, toast]);
+
+  useEffect(() => {
+    return () => {
+      if (spreadTimerRef.current) {
+        clearInterval(spreadTimerRef.current);
+      }
+    };
+  }, []);
+
+  const executeSinglePurchase = useCallback(async (purchase: SweepPurchase): Promise<"confirmed" | "failed" | "cancelled" | "insufficient_funds"> => {
+    if (!address) return "failed";
+
+    try {
+      setSpreadState(prev => prev ? { ...prev, status: "buying", currentTokenId: purchase.tokenId } : null);
+
+      const res = await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/${purchase.id}/fulfill`, {
+        walletAddress: address,
+      });
+      const data = await res.json();
+      const txData = data?.fulfillment_data?.transaction;
+
+      if (!txData?.to || !txData?.data) {
+        console.warn(`[spread-buy] Missing tx data for ${purchase.id}`);
+        return "failed";
+      }
+
+      const value = txData.value ? BigInt(txData.value) : BigInt(0);
+      const hash = await sendTransaction(wagmiConfig, {
+        to: txData.to as `0x${string}`,
+        data: txData.data as `0x${string}`,
+        value,
+      });
+
+      setSpreadState(prev => prev ? { ...prev, status: "confirming" } : null);
+      const receipt = await waitForTransactionReceipt(wagmiConfig, { hash, confirmations: 1 });
+
+      const status = receipt.status === "success" ? "confirmed" : "failed";
+      await recordPurchaseResults([{ purchaseId: purchase.id }], receipt.transactionHash, status);
+      return status;
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      if (msg.includes("insufficient funds") || msg.includes("exceeds the balance")) {
+        apiRequest("PATCH", `/api/sweeps/${sweepId}/status`, { status: "insufficient_funds" }).catch(() => {});
+        return "insufficient_funds";
+      }
+      if (msg.includes("User rejected") || msg.includes("denied")) {
+        return "cancelled";
+      }
+      console.error(`[spread-buy] Error for ${purchase.id}:`, msg.slice(0, 300));
+      return "failed";
+    }
+  }, [address, sweepId, recordPurchaseResults]);
+
+  const startSpreadBuy = useCallback(async () => {
+    if (!address || !purchases || purchases.length === 0 || isExecutingRef.current) return;
+    isExecutingRef.current = true;
+    spreadActiveRef.current = true;
+
+    const intervalSec = Math.max(sweep.intervalMinutes * 60, 10);
+    const purchaseList = [...purchases];
+
+    setSpreadState({
+      status: "buying",
+      total: purchaseList.length,
+      completed: 0,
+      failed: 0,
+      currentIndex: 0,
+      currentTokenId: purchaseList[0].tokenId,
+      secondsRemaining: 0,
+      intervalSeconds: intervalSec,
+    });
+
+    for (let i = 0; i < purchaseList.length; i++) {
+      if (!spreadActiveRef.current) break;
+
+      const purchase = purchaseList[i];
+      setSpreadState(prev => prev ? {
+        ...prev,
+        currentIndex: i,
+        currentTokenId: purchase.tokenId,
+        status: "buying",
+        secondsRemaining: 0,
+      } : null);
+
+      const result = await executeSinglePurchase(purchase);
+
+      if (result === "cancelled") {
+        toast({
+          title: "Spread Buy stopped",
+          description: `Transaction rejected. ${i} of ${purchaseList.length} items purchased.`,
+        });
+        break;
+      }
+
+      if (result === "insufficient_funds") {
+        toast({
+          title: "Insufficient wallet funds",
+          description: `Wallet ran out of APE after ${i} purchases.`,
+          variant: "destructive",
+        });
+        break;
+      }
+
+      setSpreadState(prev => prev ? {
+        ...prev,
+        completed: result === "confirmed" ? prev.completed + 1 : prev.completed,
+        failed: result === "failed" ? prev.failed + 1 : prev.failed,
+      } : null);
+
+      invalidateAll();
+
+      if (i < purchaseList.length - 1 && spreadActiveRef.current) {
+        setSpreadState(prev => prev ? {
+          ...prev,
+          status: "waiting",
+          secondsRemaining: intervalSec,
+        } : null);
+
+        await new Promise<void>((resolve) => {
+          spreadResolveRef.current = resolve;
+          let remaining = intervalSec;
+          spreadTimerRef.current = setInterval(() => {
+            remaining--;
+            setSpreadState(prev => prev ? { ...prev, secondsRemaining: remaining } : null);
+            if (remaining <= 0 || !spreadActiveRef.current) {
+              if (spreadTimerRef.current) {
+                clearInterval(spreadTimerRef.current);
+                spreadTimerRef.current = null;
+              }
+              spreadResolveRef.current = null;
+              resolve();
+            }
+          }, 1000);
+        });
+      }
+    }
+
+    const finalState = spreadActiveRef.current;
+    spreadActiveRef.current = false;
+    isExecutingRef.current = false;
+
+    setSpreadState(prev => {
+      if (prev && finalState) {
+        const totalDone = prev.completed + prev.failed;
+        if (totalDone === prev.total) {
+          toast({
+            title: prev.failed > 0 && prev.completed === 0 ? "All purchases failed" : "Spread Buy complete",
+            description: prev.failed > 0
+              ? `${prev.completed} purchased, ${prev.failed} failed out of ${prev.total} items.`
+              : `Successfully purchased ${prev.completed} item${prev.completed !== 1 ? "s" : ""} over time.`,
+            variant: prev.failed > 0 && prev.completed === 0 ? "destructive" : "default",
+          });
+        }
+      }
+      return null;
+    });
+
+    invalidateAll();
+  }, [address, purchases, sweep.intervalMinutes, executeSinglePurchase, invalidateAll, toast]);
 
   const handleTxError = useCallback((msg: string, itemCount: number) => {
     if (msg.includes("insufficient funds") || msg.includes("exceeds the balance")) {
@@ -464,7 +668,7 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
   }, [autoBuyEnabled, purchases, address, executeBatch]);
 
   const isOwner = address?.toLowerCase() === sweep.walletAddress.toLowerCase();
-  const isRunning = !!progress;
+  const isRunning = !!progress || !!spreadState;
 
   if (isLoading) {
     return (
@@ -501,7 +705,7 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
                     if (!val) lastAutoBuyIdsRef.current = "";
                     setAutoBuyEnabled(val);
                   }}
-                  disabled={isRunning}
+                  disabled={isRunning || !!spreadState}
                   data-testid="switch-auto-buy"
                 />
               </div>
@@ -545,20 +749,79 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
           </div>
         )}
 
+        {spreadState && (
+          <div className="mb-4 p-3 rounded-md bg-violet-500/5 border border-violet-500/20">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="flex items-center gap-2">
+                {spreadState.status === "waiting" ? (
+                  <Timer className="w-4 h-4 text-violet-400" />
+                ) : (
+                  <Loader2 className="w-4 h-4 animate-spin text-violet-400" />
+                )}
+                <span className="text-sm font-medium text-foreground">
+                  {spreadState.status === "waiting"
+                    ? `Next purchase in ${formatCountdown(spreadState.secondsRemaining)}`
+                    : spreadState.status === "confirming"
+                    ? `Confirming Token #${spreadState.currentTokenId}...`
+                    : `Purchasing Token #${spreadState.currentTokenId}...`}
+                </span>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={stopSpreadBuy}
+                className="gap-1.5 text-destructive"
+                data-testid="button-stop-spread"
+              >
+                <XCircle className="w-3.5 h-3.5" />
+                Stop
+              </Button>
+            </div>
+            <Progress
+              value={spreadState.total > 0 ? ((spreadState.completed + spreadState.failed) / spreadState.total) * 100 : 0}
+              className="h-1.5"
+            />
+            <div className="flex items-center gap-3 text-xs mt-2 flex-wrap">
+              <span className="text-muted-foreground">
+                {spreadState.currentIndex + 1} of {spreadState.total}
+              </span>
+              {spreadState.completed > 0 && (
+                <span className="text-emerald-400">{spreadState.completed} bought</span>
+              )}
+              {spreadState.failed > 0 && (
+                <span className="text-red-400">{spreadState.failed} failed</span>
+              )}
+              <span className="text-violet-400">
+                {formatInterval(sweep.intervalMinutes)} between purchases
+              </span>
+            </div>
+          </div>
+        )}
+
         {hasPurchases && (
           <>
             <div className="space-y-2">
-              {purchases.map((purchase) => {
+              {purchases.map((purchase, idx) => {
                 const price = parseFloat(purchase.price);
-                const isCurrent = progress?.currentItem?.includes(purchase.tokenId);
+                const isBatchCurrent = progress?.currentItem?.includes(purchase.tokenId);
+                const isSpreadCurrent = spreadState?.currentTokenId === purchase.tokenId && spreadState?.status !== "waiting";
+                const isSpreadDone = spreadState && idx < spreadState.currentIndex;
+                const isSpreadWaiting = spreadState?.status === "waiting" && idx === spreadState.currentIndex;
+                const isCurrent = isBatchCurrent || isSpreadCurrent;
                 return (
                   <div
                     key={purchase.id}
-                    className={`flex items-center justify-between gap-3 p-3 rounded-md ${isCurrent ? "bg-primary/10 border border-primary/20" : "bg-muted/30"}`}
+                    className={`flex items-center justify-between gap-3 p-3 rounded-md ${
+                      isCurrent ? "bg-primary/10 border border-primary/20" :
+                      isSpreadDone ? "bg-emerald-500/5 border border-emerald-500/10" :
+                      isSpreadWaiting ? "bg-violet-500/5 border border-violet-500/10" :
+                      "bg-muted/30"
+                    }`}
                     data-testid={`purchase-item-${purchase.id}`}
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       {isCurrent && <Loader2 className="w-3.5 h-3.5 animate-spin text-primary flex-shrink-0" />}
+                      {isSpreadDone && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />}
                       <div>
                         <p className="text-sm font-medium text-foreground">Token #{purchase.tokenId}</p>
                         <p className="text-xs text-muted-foreground mt-0.5">{price.toFixed(4)} APE</p>
@@ -566,7 +829,17 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
                     </div>
                     {isCurrent && (
                       <Badge variant="outline" className="no-default-hover-elevate no-default-active-elevate text-xs bg-primary/10 text-primary border-primary/20">
-                        {progress?.status === "confirming" ? "Confirming" : "Signing"}
+                        {(progress?.status === "confirming" || spreadState?.status === "confirming") ? "Confirming" : "Signing"}
+                      </Badge>
+                    )}
+                    {isSpreadDone && (
+                      <Badge variant="outline" className="no-default-hover-elevate no-default-active-elevate text-xs bg-emerald-500/10 text-emerald-400 border-emerald-500/20">
+                        Done
+                      </Badge>
+                    )}
+                    {isSpreadWaiting && (
+                      <Badge variant="outline" className="no-default-hover-elevate no-default-active-elevate text-xs bg-violet-500/10 text-violet-400 border-violet-500/20">
+                        Up Next
                       </Badge>
                     )}
                   </div>
@@ -575,19 +848,33 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
             </div>
 
             {isOwner && !isRunning && (
-              <div className="mt-4 flex items-center justify-between gap-3 flex-wrap">
-                <p className="text-xs text-muted-foreground">
-                  Total: {totalCost.toFixed(4)} APE for {purchases.length} items (paid from wallet)
-                </p>
-                <Button
-                  onClick={() => executeBatch()}
-                  disabled={isRunning}
-                  className="gap-1.5"
-                  data-testid="button-execute-all"
-                >
-                  <Zap className="w-4 h-4" />
-                  Execute All ({purchases.length})
-                </Button>
+              <div className="mt-4 space-y-3">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <p className="text-xs text-muted-foreground">
+                    Total: {totalCost.toFixed(4)} APE for {purchases.length} items (paid from wallet)
+                  </p>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Button
+                      variant="outline"
+                      onClick={() => startSpreadBuy()}
+                      disabled={isRunning}
+                      className="gap-1.5"
+                      data-testid="button-spread-buy"
+                    >
+                      <Timer className="w-4 h-4" />
+                      Spread Buy
+                    </Button>
+                    <Button
+                      onClick={() => executeBatch()}
+                      disabled={isRunning}
+                      className="gap-1.5"
+                      data-testid="button-execute-all"
+                    >
+                      <Zap className="w-4 h-4" />
+                      Execute All ({purchases.length})
+                    </Button>
+                  </div>
+                </div>
               </div>
             )}
           </>
@@ -595,7 +882,7 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
 
         {isOwner && !autoBuyEnabled && !isRunning && hasPurchases && (
           <p className="text-xs text-muted-foreground mt-3">
-            Click "Execute All" to purchase all queued items in a single transaction with one signature. Enable Auto-Buy to purchase automatically as listings are found.
+            <strong>Execute All</strong> buys everything in one transaction. <strong>Spread Buy</strong> purchases one item every {formatInterval(sweep.intervalMinutes)}, spreading buys over time. Each purchase requires a wallet signature.
           </p>
         )}
       </CardContent>

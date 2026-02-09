@@ -37,8 +37,9 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 ## Purchase Flow
 1. Engine finds eligible listings → queues as `sweep_purchases` (status: queued)
 2. User sees pending purchases on sweep detail page
-3. Two execution modes:
+3. Three execution modes:
    - **Execute All**: User clicks once, server batch-fetches fulfillment data from OpenSea, constructs a single Seaport `fulfillAvailableAdvancedOrders` call combining all orders — one wallet signature buys all items
+   - **Spread Buy**: Purchases one item at a time, waiting the sweep's configured interval between each purchase. Gets fresh fulfillment data per purchase. Shows countdown timer between purchases, progress tracking, and a stop button. Each purchase requires a wallet signature.
    - **Auto-Buy**: Toggle on the sweep detail page. When enabled, client auto-executes any new queued purchases as the engine finds them (polling every 5s)
 4. Flow: server gets OpenSea fulfillment data per order → extracts full Seaport order structs → encodes single `fulfillAvailableAdvancedOrders` batch call → client sends one tx from wallet → server records results
 5. Fallback: If batch encoding fails (e.g., missing order data), falls back to individual transactions (one per item)
@@ -80,6 +81,7 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 - `OPENSEA_API_KEY` - OpenSea API key for marketplace queries
 
 ## Recent Changes
+- 2026-02-09: Added Spread Buy mode — purchases items one at a time at the sweep's interval with countdown timer, stop button, and per-item progress
 - 2026-02-09: Rewrote batch Seaport construction to properly extract advancedOrder from OpenSea API input_data
 - 2026-02-09: Fixed fulfillerConduitKey extraction (was looking at wrong path in response)
 - 2026-02-09: Added criteriaResolvers aggregation from individual fulfillment responses
