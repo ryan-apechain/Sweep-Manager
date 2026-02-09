@@ -18,6 +18,7 @@ A web3 application for setting up and managing automated NFT collection sweeps o
   - `lib/wagmi.ts` - RainbowKit/wagmi configuration for ApeChain
   - `lib/useEscrow.ts` - Wagmi hooks for contract deploy, deposit, withdraw, cancel
   - `lib/contract.ts` - Compiled ABI + bytecode for SweepEscrow contract
+  - `lib/seaport-abi.ts` - Seaport 1.6 ABI for calldata encoding
 - `contracts/` - Solidity smart contracts
   - `SweepEscrow.sol` - Escrow contract for holding sweep funds
   - `compile.cjs` - Compilation script using solc
@@ -25,6 +26,7 @@ A web3 application for setting up and managing automated NFT collection sweeps o
   - `routes.ts` - API endpoints for sweep CRUD, activity logs, purchases, fulfillment
   - `storage.ts` - Database storage interface
   - `opensea.ts` - OpenSea API v2 client for ApeChain listing queries + fulfillment
+  - `seaport-abi.ts` - Seaport 1.6 ABI for server-side calldata encoding
   - `sweep-engine.ts` - Automated sweep engine with interval-based polling
   - `db.ts` - PostgreSQL connection
   - `seed.ts` - Demo seed data
@@ -52,10 +54,13 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 
 ## Smart Contract
 - **SweepEscrow.sol**: Holds APE deposits per sweep, tracks owner/balance/totalDeposited/active
-- Functions: deposit(bytes32), withdraw(bytes32), cancel(bytes32), batchExecutePurchases(bytes32, address[], bytes[], uint256[]), getSweep(bytes32), getBalance(bytes32)
+- Functions: deposit(bytes32), withdraw(bytes32), cancel(bytes32), batchExecutePurchases(bytes32, address[], bytes[], uint256[]), getSweep(bytes32), getBalance(bytes32), forwardNFT(bytes32, address, uint256)
 - `batchExecutePurchases`: Takes arrays of Seaport contract targets, calldata, and values. Executes all purchases in a single transaction using escrowed funds. Each failed sub-call refunds its value back to the sweep balance; successful calls deduct from balance.
+- Implements ERC721/ERC1155 receiver callbacks (onERC721Received, onERC1155Received, onERC1155BatchReceived) for safety
+- `forwardNFT`: Allows sweep owner to claim any NFTs accidentally sent to the escrow contract
 - Sweep IDs on-chain are keccak256(walletAddress + sweepUUID) to prevent ownership hijacking
 - Contract address is stored server-side and can only be set once (immutable after first set)
+- **Calldata Encoding**: Uses Seaport 1.6 ABI (server/seaport-abi.ts) with ethers.Interface for proper encoding of complex nested tuple types from OpenSea fulfillment data. Parameters are ordered by ABI field names, not JSON key order.
 
 ## API Routes
 - `GET /api/sweeps/:walletAddress` - Get sweeps by wallet
@@ -87,6 +92,9 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 - `ESCROW_CONTRACT_ADDRESS` - (optional) Pre-deployed escrow contract address
 
 ## Recent Changes
+- 2026-02-09: Fixed Seaport calldata encoding - replaced raw function signature parsing with proper Seaport 1.6 ABI encoding using ethers.Interface with name-ordered parameters
+- 2026-02-09: Changed fulfiller address to user wallet (NFTs go directly to wallet, escrow pays from balance)
+- 2026-02-09: Enhanced escrow contract with ERC721/ERC1155 receiver callbacks, NFT forwarding, and receive() fallback
 - 2026-02-08: Redesigned purchase execution to use escrow contract's batchExecutePurchases - single signature buys all items using escrowed funds
 - 2026-02-08: Added automated sweep engine with OpenSea API v2 integration
 - 2026-02-08: Added purchase queue, fulfillment flow, and activity logging

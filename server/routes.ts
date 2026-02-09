@@ -7,30 +7,96 @@ import { seedDatabase } from "./seed";
 import { startSweepEngine } from "./sweep-engine";
 import { getFulfillmentData } from "./opensea";
 import { ethers } from "ethers";
+import { SEAPORT_ABI } from "./seaport-abi";
 
-function sanitizeForAbi(value: any): any {
+const seaportInterface = new ethers.Interface(SEAPORT_ABI as any[]);
+
+function sanitizeInputData(value: any): any {
   if (value === null || value === undefined) return value;
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return value;
-  if (Array.isArray(value)) return value.map(sanitizeForAbi);
+  if (Array.isArray(value)) return value.map(sanitizeInputData);
   if (typeof value === 'object') {
     if ('type' in value && value.type === 'BigNumber' && 'hex' in value) return value.hex;
     if ('hex' in value && typeof value.hex === 'string' && Object.keys(value).length <= 2) return value.hex;
     const result: Record<string, any> = {};
     for (const [k, v] of Object.entries(value)) {
-      result[k] = sanitizeForAbi(v);
+      result[k] = sanitizeInputData(v);
     }
     return result;
   }
   return value;
 }
 
-function cleanFunctionSignature(fnSig: string): string {
-  let clean = fnSig;
-  clean = clean.replace(/\b(memory|calldata|storage|indexed)\b/g, '');
-  clean = clean.replace(/\bpayable\s+/g, '');
-  clean = clean.replace(/\s+\w+\s*(?=[,\)\]])/g, '');
-  clean = clean.replace(/\s+/g, ' ').replace(/\( /g, '(').replace(/ \)/g, ')').replace(/ ,/g, ',');
-  return clean;
+function extractFunctionName(fnSig: string): string {
+  const match = fnSig.match(/^(\w+)\s*\(/);
+  return match ? match[1] : fnSig;
+}
+
+function orderParamsByAbi(fragment: ethers.FunctionFragment, inputData: Record<string, any>): any[] {
+  const ordered: any[] = [];
+  for (const input of fragment.inputs) {
+    const paramName = input.name;
+    if (paramName in inputData) {
+      ordered.push(inputData[paramName]);
+    } else {
+      const keys = Object.keys(inputData);
+      const idx = fragment.inputs.indexOf(input);
+      if (idx < keys.length) {
+        ordered.push(inputData[keys[idx]]);
+      } else {
+        ordered.push(undefined);
+      }
+    }
+  }
+  return ordered;
+}
+
+function tryEncodeCalldata(fnSig: string, inputData: any): string | null {
+  const fnName = extractFunctionName(fnSig);
+  const sanitized = sanitizeInputData(inputData);
+
+  console.log(`[encode] Function: ${fnName}, input_data keys: ${JSON.stringify(Object.keys(inputData))}`);
+
+  try {
+    const fragment = seaportInterface.getFunction(fnName);
+    if (!fragment) {
+      console.log(`[encode] Function ${fnName} not found in Seaport ABI`);
+      return null;
+    }
+
+    const orderedParams = orderParamsByAbi(fragment, sanitized);
+    console.log(`[encode] Ordered ${orderedParams.length} params by ABI for ${fnName}: ${fragment.inputs.map(i => i.name).join(', ')}`);
+
+    try {
+      const encoded = seaportInterface.encodeFunctionData(fragment, orderedParams);
+      console.log(`[encode] SUCCESS via Seaport ABI (name-ordered): ${fnName} (selector: ${encoded.slice(0, 10)}, length: ${encoded.length})`);
+      return encoded;
+    } catch (e: any) {
+      console.log(`[encode] Seaport ABI name-ordered failed for ${fnName}: ${e.message?.slice(0, 200)}`);
+    }
+
+    try {
+      const arrayParams = orderedParams.map(v => structToArray(v));
+      const encoded = seaportInterface.encodeFunctionData(fragment, arrayParams);
+      console.log(`[encode] SUCCESS via Seaport ABI (name-ordered + array-converted): ${fnName} (selector: ${encoded.slice(0, 10)})`);
+      return encoded;
+    } catch (e: any) {
+      console.log(`[encode] Seaport ABI name-ordered + array-convert failed for ${fnName}: ${e.message?.slice(0, 200)}`);
+    }
+
+    const fallbackValues = Object.values(sanitized);
+    try {
+      const encoded = seaportInterface.encodeFunctionData(fragment, fallbackValues);
+      console.log(`[encode] SUCCESS via Seaport ABI (Object.values fallback): ${fnName} (selector: ${encoded.slice(0, 10)})`);
+      return encoded;
+    } catch (e: any) {
+      console.log(`[encode] Seaport ABI Object.values fallback failed: ${e.message?.slice(0, 200)}`);
+    }
+  } catch (e: any) {
+    console.log(`[encode] Seaport ABI lookup failed for ${fnName}: ${e.message?.slice(0, 200)}`);
+  }
+
+  return null;
 }
 
 function structToArray(value: any): any {
@@ -38,40 +104,6 @@ function structToArray(value: any): any {
   if (typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(structToArray);
   return Object.values(value).map(structToArray);
-}
-
-function tryEncodeCalldata(fnSig: string, inputData: any): string | null {
-  const sanitized = sanitizeForAbi(inputData);
-  const paramValues = Object.values(sanitized);
-
-  console.log(`[encode] fnSig: ${fnSig.slice(0, 120)}...`);
-  console.log(`[encode] input_data top-level keys: ${JSON.stringify(Object.keys(inputData))}`);
-  console.log(`[encode] paramValues count: ${paramValues.length}, types: ${paramValues.map(v => Array.isArray(v) ? 'array' : typeof v).join(', ')}`);
-  if (paramValues.length === 1 && typeof paramValues[0] === 'object' && !Array.isArray(paramValues[0])) {
-    const inner = paramValues[0] as Record<string, any>;
-    console.log(`[encode] Inner struct keys: ${Object.keys(inner).join(', ')}`);
-  }
-
-  const approaches = [
-    { name: 'named-struct', sig: fnSig, vals: paramValues },
-    { name: 'cleaned-sig', sig: cleanFunctionSignature(fnSig), vals: paramValues },
-    { name: 'array-struct', sig: fnSig, vals: paramValues.map(structToArray) },
-    { name: 'cleaned+array', sig: cleanFunctionSignature(fnSig), vals: paramValues.map(structToArray) },
-  ];
-
-  for (const { name, sig, vals } of approaches) {
-    try {
-      const iface = new ethers.Interface([`function ${sig}`]);
-      const fnName = sig.split("(")[0];
-      const encoded = iface.encodeFunctionData(fnName, vals);
-      console.log(`[encode] SUCCESS with ${name} approach (${encoded.slice(0, 20)}...)`);
-      return encoded;
-    } catch (e: any) {
-      console.log(`[encode] ${name} failed: ${e.message?.slice(0, 150)}`);
-    }
-  }
-
-  return null;
 }
 
 export async function registerRoutes(
@@ -187,7 +219,7 @@ export async function registerRoutes(
   app.post("/api/sweeps/:id/purchases/:purchaseId/fulfill", async (req, res) => {
     try {
       const { id, purchaseId } = req.params;
-      const { walletAddress } = req.body;
+      const { walletAddress, contractAddress: clientContract } = req.body;
 
       if (!walletAddress) {
         return res.status(400).json({ message: "Wallet address required" });
@@ -249,6 +281,8 @@ export async function registerRoutes(
         return res.status(400).json({ message: "Wallet address required" });
       }
 
+      const escrowAddress = clientContractAddress || process.env.ESCROW_CONTRACT_ADDRESS || null;
+
       const sweep = await storage.getSweep(id);
       if (!sweep) {
         return res.status(404).json({ message: "Sweep not found" });
@@ -282,7 +316,7 @@ export async function registerRoutes(
         return res.json({ items: [], totalQueued: allPurchases.length });
       }
 
-      console.log(`[batch-fulfill] Sweep ${id}: ${allPurchases.length} queued, fulfilling ${purchases.length} (max: ${maxQty}, acquired: ${sweep.itemsAcquired}), walletAddress=${walletAddress}`);
+      console.log(`[batch-fulfill] Sweep ${id}: ${allPurchases.length} queued, fulfilling ${purchases.length} (max: ${maxQty}, acquired: ${sweep.itemsAcquired}), walletAddress=${walletAddress}, escrow=${escrowAddress}`);
 
       const items: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = [];
       const errors: string[] = [];
@@ -290,10 +324,14 @@ export async function registerRoutes(
       for (const purchase of purchases) {
         try {
           console.log(`[batch-fulfill] Fetching fulfillment for purchase ${purchase.id}, orderHash=${purchase.orderHash}, protocolAddress=${purchase.protocolAddress}`);
+
+          const fulfillerForOpenSea = walletAddress;
+          console.log(`[batch-fulfill] Using fulfiller: ${fulfillerForOpenSea} (wallet receives NFTs, escrow pays from balance)`);
+
           const fulfillment = await getFulfillmentData(
             purchase.orderHash,
             purchase.protocolAddress || "",
-            walletAddress
+            fulfillerForOpenSea
           );
 
           if (!fulfillment) {

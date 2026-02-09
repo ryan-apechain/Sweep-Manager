@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+interface IERC721 {
+    function safeTransferFrom(address from, address to, uint256 tokenId) external;
+    function transferFrom(address from, address to, uint256 tokenId) external;
+}
+
 contract SweepEscrow {
     struct Sweep {
         address owner;
@@ -16,6 +21,7 @@ contract SweepEscrow {
     event SweepCancelled(bytes32 indexed sweepId, address indexed owner, uint256 refunded);
     event PurchaseExecuted(bytes32 indexed sweepId, address indexed target, uint256 value, bool success);
     event BatchExecuted(bytes32 indexed sweepId, uint256 total, uint256 succeeded, uint256 totalSpent);
+    event NFTForwarded(address indexed nftContract, uint256 indexed tokenId, address indexed recipient);
 
     modifier onlySweepOwner(bytes32 sweepId) {
         require(sweeps[sweepId].owner == msg.sender, "Not sweep owner");
@@ -121,4 +127,23 @@ contract SweepEscrow {
     function getBalance(bytes32 sweepId) external view returns (uint256) {
         return sweeps[sweepId].balance;
     }
+
+    function forwardNFT(bytes32 sweepId, address nftContract, uint256 tokenId) external onlySweepOwner(sweepId) {
+        IERC721(nftContract).transferFrom(address(this), msg.sender, tokenId);
+        emit NFTForwarded(nftContract, tokenId, msg.sender);
+    }
+
+    function onERC721Received(address, address, uint256, bytes calldata) external pure returns (bytes4) {
+        return this.onERC721Received.selector;
+    }
+
+    function onERC1155Received(address, address, uint256, uint256, bytes calldata) external pure returns (bytes4) {
+        return bytes4(keccak256("onERC1155Received(address,address,uint256,uint256,bytes)"));
+    }
+
+    function onERC1155BatchReceived(address, address, uint256[] calldata, uint256[] calldata, bytes calldata) external pure returns (bytes4) {
+        return bytes4(keccak256("onERC1155BatchReceived(address,address,uint256[],uint256[],bytes)"));
+    }
+
+    receive() external payable {}
 }

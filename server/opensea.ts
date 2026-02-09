@@ -166,7 +166,13 @@ export async function getFulfillmentData(
     const data = await res.json();
     const txn = data?.fulfillment_data?.transaction;
     if (txn) {
-      log(`Fulfillment OK for ${orderHash}: to=${txn.to}, hasData=${!!txn.data}, hasInputData=${!!txn.input_data}, fn=${txn.function?.slice(0, 60) || 'none'}, value=${txn.value}`, "opensea");
+      log(`Fulfillment OK for ${orderHash}: to=${txn.to}, hasData=${!!txn.data}, hasInputData=${!!txn.input_data}, fn=${(txn.function as string)?.slice(0, 80) || 'none'}, value=${txn.value}`, "opensea");
+      if (txn.data) {
+        log(`Fulfillment has pre-encoded data (length ${txn.data.length}): ${txn.data.slice(0, 74)}...`, "opensea");
+      }
+      if (txn.input_data) {
+        log(`Fulfillment input_data keys: ${JSON.stringify(Object.keys(txn.input_data))}`, "opensea");
+      }
     } else {
       log(`Fulfillment response missing transaction for ${orderHash}: ${JSON.stringify(data).slice(0, 500)}`, "opensea");
     }

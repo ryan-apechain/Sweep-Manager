@@ -4,6 +4,7 @@ import { useAccount } from "wagmi";
 import { waitForTransactionReceipt } from "@wagmi/core";
 import { formatEther, decodeEventLog } from "viem";
 import { SWEEP_ESCROW_ABI } from "@/lib/contract";
+import { SEAPORT_ABI } from "@/lib/seaport-abi";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -90,15 +91,6 @@ function structToArray(value: any): any {
   if (typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(structToArray);
   return Object.values(value).map(structToArray);
-}
-
-function cleanFnSig(fnSig: string): string {
-  let clean = fnSig;
-  clean = clean.replace(/\b(memory|calldata|storage|indexed)\b/g, '');
-  clean = clean.replace(/\bpayable\s+/g, '');
-  clean = clean.replace(/\s+\w+\s*(?=[,\)\]])/g, '');
-  clean = clean.replace(/\s+/g, ' ').replace(/\( /g, '(').replace(/ \)/g, ')').replace(/ ,/g, ',');
-  return clean;
 }
 
 function InfoRow({ icon: Icon, label, value, mono = false }: { icon: any; label: string; value: string; mono?: boolean }) {
@@ -354,29 +346,40 @@ function PurchaseQueueSection({ sweepId, sweep, contractAddress }: { sweepId: st
           try {
             const { Interface } = await import('ethers');
             const fnSig = txData.function as string;
+            const fnName = fnSig.match(/^(\w+)\s*\(/)?.[1] || fnSig;
             const sanitized = sanitizeValues(txData.input_data);
-            const paramValues = Object.values(sanitized);
 
-            const approaches = [
-              { name: 'named', sig: fnSig, vals: paramValues },
-              { name: 'cleaned', sig: cleanFnSig(fnSig), vals: paramValues },
-              { name: 'array', sig: fnSig, vals: paramValues.map(structToArray) },
-              { name: 'cleaned+array', sig: cleanFnSig(fnSig), vals: paramValues.map(structToArray) },
-            ];
-
-            for (const { name, sig, vals } of approaches) {
-              try {
-                const iface = new Interface([`function ${sig}`]);
-                const fnName = sig.split("(")[0];
-                calldata = iface.encodeFunctionData(fnName, vals) as `0x${string}`;
-                console.log(`Client encoded (${name}) for ${item.purchaseId}: ${calldata.slice(0, 20)}...`);
-                break;
-              } catch (e: any) {
-                console.log(`Client ${name} failed for ${item.purchaseId}: ${e.message?.slice(0, 100)}`);
+            const seaportIface = new Interface(SEAPORT_ABI as any[]);
+            const fragment = seaportIface.getFunction(fnName);
+            if (fragment) {
+              const orderedParams: any[] = [];
+              for (const input of fragment.inputs) {
+                if (input.name in sanitized) {
+                  orderedParams.push(sanitized[input.name]);
+                } else {
+                  const keys = Object.keys(sanitized);
+                  const idx = fragment.inputs.indexOf(input);
+                  orderedParams.push(idx < keys.length ? sanitized[keys[idx]] : undefined);
+                }
               }
+
+              try {
+                calldata = seaportIface.encodeFunctionData(fragment, orderedParams) as `0x${string}`;
+                console.log(`Client encoded via Seaport ABI (name-ordered) for ${item.purchaseId}: ${calldata.slice(0, 20)}...`);
+              } catch {
+                try {
+                  calldata = seaportIface.encodeFunctionData(fragment, orderedParams.map(structToArray)) as `0x${string}`;
+                  console.log(`Client encoded via Seaport ABI (name-ordered + array) for ${item.purchaseId}: ${calldata.slice(0, 20)}...`);
+                } catch {
+                  calldata = seaportIface.encodeFunctionData(fragment, Object.values(sanitized)) as `0x${string}`;
+                  console.log(`Client encoded via Seaport ABI (fallback) for ${item.purchaseId}: ${calldata.slice(0, 20)}...`);
+                }
+              }
+            } else {
+              console.warn(`Function ${fnName} not in Seaport ABI for ${item.purchaseId}`);
             }
           } catch (encErr: any) {
-            console.warn(`Client encoding import failed for ${item.purchaseId}:`, encErr.message?.slice(0, 200));
+            console.warn(`Client Seaport ABI encoding failed for ${item.purchaseId}:`, encErr.message?.slice(0, 200));
           }
           if (!calldata) continue;
         }
