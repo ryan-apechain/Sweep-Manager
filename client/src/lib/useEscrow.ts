@@ -285,7 +285,9 @@ export function useBatchExecutePurchases(contractAddress: `0x${string}` | null) 
       } catch (simErr: any) {
         const reason = simErr?.cause?.reason || simErr?.shortMessage || simErr?.message || "Unknown reason";
         console.error(`[batchExecute] Simulation FAILED:`, reason);
-        console.error(`[batchExecute] Full sim error:`, JSON.stringify(simErr, null, 2).slice(0, 1000));
+        try {
+          console.error(`[batchExecute] Full sim error:`, JSON.stringify(simErr, (_, v) => typeof v === 'bigint' ? v.toString() : v, 2).slice(0, 1000));
+        } catch { console.error(`[batchExecute] Full sim error (unstringifiable):`, simErr); }
         throw new Error(`Transaction would fail: ${reason}`);
       }
 
