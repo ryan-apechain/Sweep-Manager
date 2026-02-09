@@ -337,10 +337,10 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
         walletAddress: address,
       });
       const data = await res.json();
-      const txData = data?.fulfillment_data?.transaction;
+      const txData = data?.fulfillment?.fulfillment_data?.transaction;
 
       if (!txData?.to || !txData?.data) {
-        console.warn(`[spread-buy] Missing tx data for ${purchase.id}`);
+        console.warn(`[spread-buy] Missing tx data for ${purchase.id}`, JSON.stringify(data).slice(0, 500));
         return "failed";
       }
 
