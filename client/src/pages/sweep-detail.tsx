@@ -2,7 +2,6 @@ import { useQuery, useMutation } from "@tanstack/react-query";
 import { useRoute, Link } from "wouter";
 import { useAccount } from "wagmi";
 import { waitForTransactionReceipt, sendTransaction } from "@wagmi/core";
-import { encodeFunctionData } from "viem";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -227,37 +226,6 @@ interface ExecutionProgress {
   status: ExecutionStatus;
 }
 
-const MULTICALL3_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11" as const;
-
-const multicall3Abi = [
-  {
-    name: "aggregate3Value",
-    type: "function",
-    stateMutability: "payable",
-    inputs: [
-      {
-        name: "calls",
-        type: "tuple[]",
-        components: [
-          { name: "target", type: "address" },
-          { name: "allowFailure", type: "bool" },
-          { name: "value", type: "uint256" },
-          { name: "callData", type: "bytes" },
-        ],
-      },
-    ],
-    outputs: [
-      {
-        name: "returnData",
-        type: "tuple[]",
-        components: [
-          { name: "success", type: "bool" },
-          { name: "returnData", type: "bytes" },
-        ],
-      },
-    ],
-  },
-] as const;
 
 function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Sweep }) {
   const { address } = useAccount();
@@ -284,6 +252,46 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
     queryClient.invalidateQueries({ queryKey: ["/api/sweeps", sweepId, "activity"] });
   }, [sweepId]);
 
+  const recordPurchaseResults = useCallback(async (
+    purchaseItems: Array<{ purchaseId: string }>,
+    txHash: string,
+    status: "confirmed" | "failed"
+  ) => {
+    for (const item of purchaseItems) {
+      try {
+        await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/${item.purchaseId}/complete`, {
+          txHash,
+          status,
+          walletAddress: address,
+        });
+      } catch (err) {
+        console.error(`Failed to record ${status} for ${item.purchaseId}:`, err);
+      }
+    }
+  }, [sweepId, address]);
+
+  const handleTxError = useCallback((msg: string, itemCount: number) => {
+    if (msg.includes("insufficient funds") || msg.includes("exceeds the balance")) {
+      toast({
+        title: "Insufficient wallet funds",
+        description: `Your wallet doesn't have enough APE to purchase ${itemCount} items.`,
+        variant: "destructive",
+      });
+      apiRequest("PATCH", `/api/sweeps/${sweepId}/status`, { status: "insufficient_funds" }).catch(() => {});
+    } else if (msg.includes("User rejected") || msg.includes("denied")) {
+      toast({
+        title: "Transaction cancelled",
+        description: "You rejected the transaction. No items were purchased.",
+      });
+    } else {
+      toast({
+        title: "Transaction failed",
+        description: msg.length > 200 ? msg.slice(0, 200) + "..." : msg,
+        variant: "destructive",
+      });
+    }
+  }, [sweepId, toast]);
+
   const executeBatch = useCallback(async () => {
     if (!address || isExecutingRef.current) return;
     isExecutingRef.current = true;
@@ -295,11 +303,13 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
         walletAddress: address,
       });
       const data = await res.json();
-      const batchItems: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = data?.items || [];
+      const items: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment?: any }> = data?.items || [];
       const fulfillErrors: string[] = data?.errors || [];
       const totalQueued: number = data?.totalQueued || 0;
+      const mode: string = data?.mode || "individual";
+      const batchTransaction = data?.batchTransaction;
 
-      if (batchItems.length === 0) {
+      if (items.length === 0) {
         const desc = totalQueued > 0 && fulfillErrors.length > 0
           ? `${totalQueued} queued items failed to get fulfillment data. First error: ${fulfillErrors[0]?.split(': ').slice(-1)[0] || 'Unknown error'}`
           : "All queued items have been processed or none are available.";
@@ -309,148 +319,120 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
         return;
       }
 
-      const validItems: Array<{ purchaseId: string; tokenId: string; price: string; target: string; callData: string; value: bigint }> = [];
+      const tokenIds = items.map(i => `#${i.tokenId}`).join(", ");
 
-      for (const item of batchItems) {
-        const txData = item.fulfillment?.fulfillment_data?.transaction;
-        if (txData?.to && txData?.data) {
-          validItems.push({
-            purchaseId: item.purchaseId,
-            tokenId: item.tokenId,
-            price: item.price,
-            target: txData.to,
-            callData: txData.data,
-            value: txData.value ? BigInt(txData.value) : BigInt(0),
+      if (mode === "batch" && batchTransaction) {
+        setProgress({
+          total: items.length,
+          completed: 0,
+          failed: 0,
+          currentItem: `Sign once to buy ${items.length} items`,
+          status: "executing",
+        });
+
+        console.log(`[executeBatch] Seaport batch: ${items.length} items, target=${batchTransaction.to}, value=${batchTransaction.value}`);
+
+        try {
+          const hash = await sendTransaction(wagmiConfig, {
+            to: batchTransaction.to as `0x${string}`,
+            data: batchTransaction.data as `0x${string}`,
+            value: BigInt(batchTransaction.value),
           });
-        } else {
-          console.warn(`[executeBatch] Skipping item ${item.purchaseId}: missing target or calldata`);
+
+          setProgress(prev => prev ? {
+            ...prev,
+            status: "confirming",
+            currentItem: `Confirming ${items.length} purchases on-chain...`,
+          } : null);
+
+          const receipt = await waitForTransactionReceipt(wagmiConfig, { hash, confirmations: 1 });
+
+          if (receipt.status === "success") {
+            setProgress(prev => prev ? { ...prev, completed: items.length } : null);
+            await recordPurchaseResults(items, receipt.transactionHash, "confirmed");
+            toast({
+              title: "Batch purchase complete",
+              description: `Successfully purchased ${items.length} items (${tokenIds}) in a single transaction.`,
+            });
+            console.log(`[executeBatch] All ${items.length} purchases succeeded: ${receipt.transactionHash}`);
+          } else {
+            setProgress(prev => prev ? { ...prev, failed: items.length } : null);
+            await recordPurchaseResults(items, receipt.transactionHash, "failed");
+            toast({ title: "Batch purchase failed", description: "The transaction was reverted on-chain. No items were purchased.", variant: "destructive" });
+          }
+        } catch (txErr: any) {
+          const msg = txErr?.message || String(txErr);
+          console.error(`[executeBatch] Batch tx error:`, msg.slice(0, 500));
+          handleTxError(msg, items.length);
         }
-      }
+      } else {
+        let succeeded = 0;
+        let failedCount = 0;
 
-      if (validItems.length === 0) {
-        toast({ title: "No valid purchases", description: "All items were missing transaction data.", variant: "destructive" });
-        setProgress(null);
-        isExecutingRef.current = false;
-        return;
-      }
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          const txData = item.fulfillment?.fulfillment_data?.transaction;
 
-      const totalValue = validItems.reduce((sum, item) => sum + item.value, BigInt(0));
-      const tokenIds = validItems.map(i => `#${i.tokenId}`).join(", ");
-
-      setProgress({
-        total: validItems.length,
-        completed: 0,
-        failed: 0,
-        currentItem: `Sign once to buy ${validItems.length} items`,
-        status: "executing",
-      });
-
-      console.log(`[executeBatch] Multicall3 batch: ${validItems.length} items, total value: ${totalValue.toString()}`);
-
-      try {
-        let hash: `0x${string}`;
-
-        if (validItems.length === 1) {
-          hash = await sendTransaction(wagmiConfig, {
-            to: validItems[0].target as `0x${string}`,
-            data: validItems[0].callData as `0x${string}`,
-            value: validItems[0].value,
-          });
-        } else {
-          const calls = validItems.map(item => ({
-            target: item.target as `0x${string}`,
-            allowFailure: false,
-            value: item.value,
-            callData: item.callData as `0x${string}`,
-          }));
-
-          const multicallData = encodeFunctionData({
-            abi: multicall3Abi,
-            functionName: "aggregate3Value",
-            args: [calls],
-          });
-
-          hash = await sendTransaction(wagmiConfig, {
-            to: MULTICALL3_ADDRESS,
-            data: multicallData,
-            value: totalValue,
-          });
-        }
-
-        setProgress(prev => prev ? {
-          ...prev,
-          status: "confirming",
-          currentItem: `Confirming ${validItems.length} purchase${validItems.length > 1 ? 's' : ''} on-chain...`,
-        } : null);
-
-        const receipt = await waitForTransactionReceipt(wagmiConfig, { hash, confirmations: 1 });
-
-        if (receipt.status === "success") {
-          setProgress(prev => prev ? { ...prev, completed: validItems.length } : null);
-
-          for (const item of validItems) {
-            try {
-              await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/${item.purchaseId}/complete`, {
-                txHash: receipt.transactionHash,
-                status: "confirmed",
-                walletAddress: address,
-              });
-            } catch (err) {
-              console.error(`Failed to record completion for ${item.purchaseId}:`, err);
-            }
+          if (!txData?.to || !txData?.data) {
+            console.warn(`[executeBatch] Skipping item ${item.purchaseId}: missing target or calldata`);
+            failedCount++;
+            continue;
           }
 
-          toast({
-            title: "Batch purchase complete",
-            description: `Successfully purchased ${validItems.length} item${validItems.length !== 1 ? 's' : ''} (${tokenIds}) in a single transaction.`,
-          });
-
-          console.log(`[executeBatch] All ${validItems.length} purchases succeeded: ${receipt.transactionHash}`);
-        } else {
-          setProgress(prev => prev ? { ...prev, failed: validItems.length } : null);
-
-          for (const item of validItems) {
-            try {
-              await apiRequest("POST", `/api/sweeps/${sweepId}/purchases/${item.purchaseId}/complete`, {
-                txHash: receipt.transactionHash,
-                status: "failed",
-                walletAddress: address,
-              });
-            } catch (err) {
-              console.error(`Failed to record failure for ${item.purchaseId}:`, err);
-            }
-          }
-
-          toast({
-            title: "Batch purchase failed",
-            description: "The transaction was reverted on-chain.",
-            variant: "destructive",
-          });
-        }
-      } catch (txErr: any) {
-        const msg = txErr?.message || String(txErr);
-        console.error(`[executeBatch] Tx error:`, msg.slice(0, 500));
-
-        if (msg.includes("insufficient funds") || msg.includes("exceeds the balance")) {
-          toast({
-            title: "Insufficient wallet funds",
-            description: `Your wallet doesn't have enough APE to purchase ${validItems.length} items.`,
-            variant: "destructive",
+          setProgress({
+            total: items.length,
+            completed: succeeded,
+            failed: failedCount,
+            currentItem: `Token #${item.tokenId} (${i + 1}/${items.length})`,
+            status: "executing",
           });
 
           try {
-            await apiRequest("PATCH", `/api/sweeps/${sweepId}/status`, { status: "insufficient_funds" });
-          } catch {}
-        } else if (msg.includes("User rejected") || msg.includes("denied")) {
+            const value = txData.value ? BigInt(txData.value) : BigInt(0);
+            console.log(`[executeBatch] Sending tx ${i + 1}/${items.length}: target=${txData.to}, value=${value.toString()}`);
+
+            const hash = await sendTransaction(wagmiConfig, {
+              to: txData.to as `0x${string}`,
+              data: txData.data as `0x${string}`,
+              value,
+            });
+
+            setProgress(prev => prev ? { ...prev, status: "confirming", currentItem: `Confirming Token #${item.tokenId}...` } : null);
+            const receipt = await waitForTransactionReceipt(wagmiConfig, { hash, confirmations: 1 });
+
+            if (receipt.status === "success") {
+              succeeded++;
+              await recordPurchaseResults([item], receipt.transactionHash, "confirmed");
+            } else {
+              failedCount++;
+              await recordPurchaseResults([item], receipt.transactionHash, "failed");
+            }
+          } catch (txErr: any) {
+            const msg = txErr?.message || String(txErr);
+            console.error(`[executeBatch] Tx error for ${item.purchaseId}:`, msg.slice(0, 300));
+
+            if (msg.includes("insufficient funds") || msg.includes("exceeds the balance")) {
+              handleTxError(msg, items.length - i);
+              break;
+            }
+            if (msg.includes("User rejected") || msg.includes("denied")) {
+              toast({
+                title: "Transaction cancelled",
+                description: `You rejected the transaction. ${succeeded} of ${items.length} items purchased.`,
+              });
+              break;
+            }
+            failedCount++;
+          }
+        }
+
+        if (succeeded > 0 || failedCount > 0) {
           toast({
-            title: "Transaction cancelled",
-            description: "You rejected the transaction. No items were purchased.",
-          });
-        } else {
-          toast({
-            title: "Transaction failed",
-            description: msg.length > 200 ? msg.slice(0, 200) + "..." : msg,
-            variant: "destructive",
+            title: failedCount > 0 && succeeded === 0 ? "All purchases failed" : "Purchases complete",
+            description: failedCount > 0
+              ? `${succeeded} purchased, ${failedCount} failed out of ${items.length} items.`
+              : `Successfully purchased ${succeeded} item${succeeded !== 1 ? 's' : ''}.`,
+            variant: failedCount > 0 && succeeded === 0 ? "destructive" : "default",
           });
         }
       }
@@ -469,7 +451,7 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
       isExecutingRef.current = false;
       invalidateAll();
     }
-  }, [address, sweepId, invalidateAll, toast]);
+  }, [address, sweepId, invalidateAll, toast, recordPurchaseResults, handleTxError]);
 
   useEffect(() => {
     autoBuyRef.current = autoBuyEnabled;

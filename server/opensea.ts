@@ -177,6 +177,167 @@ function tryEncodeCalldata(fnSignature: string, inputData: Record<string, any>):
   }
 }
 
+const SEAPORT_FULFILL_AVAILABLE_ABI = [
+  "function fulfillAvailableAdvancedOrders(tuple(tuple(address offerer, address zone, tuple(uint8 itemType, address token, uint256 identifierOrCriteria, uint256 startAmount, uint256 endAmount)[] offer, tuple(uint8 itemType, address token, uint256 identifierOrCriteria, uint256 startAmount, uint256 endAmount, address recipient)[] consideration, uint8 orderType, uint256 startTime, uint256 endTime, bytes32 zoneHash, uint256 salt, bytes32 conduitKey, uint256 totalOriginalConsiderationItems) parameters, uint120 numerator, uint120 denominator, bytes signature, bytes extraData)[] advancedOrders, tuple(uint256 orderIndex, uint8 side, uint256 index, uint256 identifier, bytes32[] criteriaProof)[] criteriaResolvers, tuple(uint256 orderIndex, uint256 itemIndex)[][] offerFulfillments, tuple(uint256 orderIndex, uint256 itemIndex)[][] considerationFulfillments, bytes32 fulfillerConduitKey, address recipient, uint256 maximumFulfilled) external payable returns (bool[], tuple(tuple(uint8 itemType, address token, uint256 identifier, uint256 amount) item, address offerer, address conduitKey)[])",
+];
+
+export interface BatchFulfillmentResult {
+  to: string;
+  data: string;
+  value: string;
+  purchaseIds: string[];
+}
+
+export function constructBatchSeaportTransaction(
+  fulfillmentResponses: Array<{
+    purchaseId: string;
+    fulfillment: any;
+    value: string;
+  }>,
+  recipientAddress: string
+): BatchFulfillmentResult | null {
+  try {
+    const allOrders: any[] = [];
+    const orderMap: Array<{ purchaseId: string; orderCount: number }> = [];
+    let seaportAddress: string | null = null;
+    let totalValue = BigInt(0);
+
+    for (const resp of fulfillmentResponses) {
+      const orders = resp.fulfillment?.fulfillment_data?.orders;
+      const txn = resp.fulfillment?.fulfillment_data?.transaction;
+
+      if (!orders || orders.length === 0) {
+        log(`[batch-seaport] No orders array in fulfillment for purchase ${resp.purchaseId}`, "opensea");
+        return null;
+      }
+
+      const txTo = txn?.to;
+      if (!txTo) {
+        log(`[batch-seaport] No target address for purchase ${resp.purchaseId}`, "opensea");
+        return null;
+      }
+
+      if (seaportAddress === null) {
+        seaportAddress = txTo;
+      } else if (seaportAddress.toLowerCase() !== txTo.toLowerCase()) {
+        log(`[batch-seaport] Mixed Seaport addresses: ${seaportAddress} vs ${txTo}`, "opensea");
+        return null;
+      }
+
+      const txValue = txn?.value ? BigInt(txn.value) : BigInt(0);
+      totalValue += txValue;
+
+      orderMap.push({ purchaseId: resp.purchaseId, orderCount: orders.length });
+
+      for (const order of orders) {
+        allOrders.push(order);
+      }
+    }
+
+    if (!seaportAddress || allOrders.length === 0) {
+      log(`[batch-seaport] No valid orders to batch`, "opensea");
+      return null;
+    }
+
+    for (const order of allOrders) {
+      const params = order.parameters;
+      for (const item of [...(params.offer || []), ...(params.consideration || [])]) {
+        const itemType = Number(item.itemType);
+        if (itemType === 4 || itemType === 5) {
+          log(`[batch-seaport] Criteria-based item found (itemType=${itemType}), falling back to individual`, "opensea");
+          return null;
+        }
+      }
+    }
+
+    let fulfillerConduitKey = "0x0000000000000000000000000000000000000000000000000000000000000000";
+    for (const resp of fulfillmentResponses) {
+      const inputData = resp.fulfillment?.fulfillment_data?.transaction?.input_data;
+      if (inputData?.parameters?.fulfillerConduitKey) {
+        const key = inputData.parameters.fulfillerConduitKey;
+        if (fulfillerConduitKey === "0x0000000000000000000000000000000000000000000000000000000000000000") {
+          fulfillerConduitKey = key;
+        } else if (fulfillerConduitKey !== key) {
+          log(`[batch-seaport] Mixed fulfiller conduit keys, falling back to individual`, "opensea");
+          return null;
+        }
+      }
+    }
+
+    const advancedOrders = allOrders.map((order: any) => {
+      const params = order.parameters;
+      return {
+        parameters: {
+          offerer: params.offerer,
+          zone: params.zone,
+          offer: (params.offer || []).map((o: any) => ({
+            itemType: Number(o.itemType),
+            token: o.token,
+            identifierOrCriteria: String(o.identifierOrCriteria),
+            startAmount: String(o.startAmount),
+            endAmount: String(o.endAmount),
+          })),
+          consideration: (params.consideration || []).map((c: any) => ({
+            itemType: Number(c.itemType),
+            token: c.token,
+            identifierOrCriteria: String(c.identifierOrCriteria),
+            startAmount: String(c.startAmount),
+            endAmount: String(c.endAmount),
+            recipient: c.recipient,
+          })),
+          orderType: Number(params.orderType),
+          startTime: String(params.startTime),
+          endTime: String(params.endTime),
+          zoneHash: params.zoneHash,
+          salt: String(params.salt),
+          conduitKey: params.conduitKey,
+          totalOriginalConsiderationItems: Number(params.totalOriginalConsiderationItems),
+        },
+        numerator: 1,
+        denominator: 1,
+        signature: order.signature,
+        extraData: order.extraData || "0x",
+      };
+    });
+
+    const offerFulfillments: Array<Array<{ orderIndex: number; itemIndex: number }>> = [];
+    const considerationFulfillments: Array<Array<{ orderIndex: number; itemIndex: number }>> = [];
+
+    for (let i = 0; i < allOrders.length; i++) {
+      const params = allOrders[i].parameters;
+      for (let j = 0; j < (params.offer?.length || 0); j++) {
+        offerFulfillments.push([{ orderIndex: i, itemIndex: j }]);
+      }
+      for (let j = 0; j < (params.consideration?.length || 0); j++) {
+        considerationFulfillments.push([{ orderIndex: i, itemIndex: j }]);
+      }
+    }
+
+    const iface = new ethers.Interface(SEAPORT_FULFILL_AVAILABLE_ABI);
+    const encoded = iface.encodeFunctionData("fulfillAvailableAdvancedOrders", [
+      advancedOrders,
+      [],
+      offerFulfillments,
+      considerationFulfillments,
+      fulfillerConduitKey,
+      recipientAddress,
+      allOrders.length,
+    ]);
+
+    log(`[batch-seaport] Encoded batch tx: ${allOrders.length} orders, target=${seaportAddress}, value=${totalValue.toString()}, data=${encoded.slice(0, 40)}...`, "opensea");
+
+    return {
+      to: seaportAddress,
+      data: encoded,
+      value: totalValue.toString(),
+      purchaseIds: fulfillmentResponses.map(r => r.purchaseId),
+    };
+  } catch (err: any) {
+    log(`[batch-seaport] Failed to construct batch tx: ${err.message}`, "opensea");
+    return null;
+  }
+}
+
 export async function getFulfillmentData(
   orderHash: string,
   protocolAddress: string,

@@ -5,7 +5,7 @@ import { insertSweepSchema } from "@shared/schema";
 import { z } from "zod";
 import { seedDatabase } from "./seed";
 import { startSweepEngine } from "./sweep-engine";
-import { getFulfillmentData } from "./opensea";
+import { getFulfillmentData, constructBatchSeaportTransaction } from "./opensea";
 
 export async function registerRoutes(
   httpServer: Server,
@@ -246,7 +246,31 @@ export async function registerRoutes(
 
       console.log(`[batch-fulfill] Returning ${items.length} valid items out of ${purchases.length} purchases. Errors: ${errors.length}`);
 
-      res.json({ items, errors: errors.length > 0 ? errors : undefined, totalQueued: purchases.length });
+      if (items.length > 1) {
+        const batchTx = constructBatchSeaportTransaction(
+          items.map(item => ({
+            purchaseId: item.purchaseId,
+            fulfillment: item.fulfillment,
+            value: item.fulfillment?.fulfillment_data?.transaction?.value?.toString() || "0",
+          })),
+          walletAddress
+        );
+
+        if (batchTx) {
+          console.log(`[batch-fulfill] Constructed batch Seaport tx: ${items.length} orders, target=${batchTx.to}, value=${batchTx.value}`);
+          return res.json({
+            mode: "batch",
+            batchTransaction: batchTx,
+            items: items.map(i => ({ purchaseId: i.purchaseId, tokenId: i.tokenId, price: i.price })),
+            errors: errors.length > 0 ? errors : undefined,
+            totalQueued: purchases.length,
+          });
+        } else {
+          console.log(`[batch-fulfill] Batch encoding failed, falling back to individual transactions`);
+        }
+      }
+
+      res.json({ mode: "individual", items, errors: errors.length > 0 ? errors : undefined, totalQueued: purchases.length });
     } catch (error) {
       console.error("Error in batch fulfillment:", error);
       res.status(500).json({ message: "Failed to process batch fulfillment" });
