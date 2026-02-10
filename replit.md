@@ -81,6 +81,7 @@ A web3 application for setting up and managing automated NFT collection sweeps o
 - `OPENSEA_API_KEY` - OpenSea API key for marketplace queries
 
 ## Recent Changes
+- 2026-02-10: Fixed Execute All batch Seaport construction — properly aggregates consideration fulfillments by (itemType, token, recipient) per Seaport protocol, reducing gas and preventing reverts
 - 2026-02-09: Added batch size selector to Spread Buy — users choose how many items to purchase per interval (1, 2, 3, 5, or 10), multi-item batches use single wallet signature via Seaport batching
 - 2026-02-09: Added Spread Buy mode — purchases items in configurable batch sizes at the sweep's interval with countdown timer, stop button, and per-batch progress
 - 2026-02-09: Rewrote batch Seaport construction to properly extract advancedOrder from OpenSea API input_data

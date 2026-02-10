@@ -267,9 +267,9 @@ function normalizeAdvancedOrder(extracted: any): any {
       orderType: Number(params.orderType),
       startTime: String(params.startTime),
       endTime: String(params.endTime),
-      zoneHash: params.zoneHash,
+      zoneHash: params.zoneHash || "0x0000000000000000000000000000000000000000000000000000000000000000",
       salt: String(params.salt),
-      conduitKey: params.conduitKey,
+      conduitKey: params.conduitKey || "0x0000000000000000000000000000000000000000000000000000000000000000",
       totalOriginalConsiderationItems: Number(params.totalOriginalConsiderationItems),
     },
     numerator: Number(extracted.numerator) || 1,
@@ -384,15 +384,26 @@ export function constructBatchSeaportTransaction(
     const offerFulfillments: Array<Array<{ orderIndex: number; itemIndex: number }>> = [];
     const considerationFulfillments: Array<Array<{ orderIndex: number; itemIndex: number }>> = [];
 
+    const considGroups = new Map<string, Array<{ orderIndex: number; itemIndex: number }>>();
+
     for (let i = 0; i < advancedOrders.length; i++) {
       const params = advancedOrders[i].parameters;
       for (let j = 0; j < (params.offer?.length || 0); j++) {
         offerFulfillments.push([{ orderIndex: i, itemIndex: j }]);
       }
       for (let j = 0; j < (params.consideration?.length || 0); j++) {
-        considerationFulfillments.push([{ orderIndex: i, itemIndex: j }]);
+        const item = params.consideration[j];
+        const key = `${Number(item.itemType)}:${(item.token || ethers.ZeroAddress).toLowerCase()}:${(item.recipient || ethers.ZeroAddress).toLowerCase()}`;
+        if (!considGroups.has(key)) considGroups.set(key, []);
+        considGroups.get(key)!.push({ orderIndex: i, itemIndex: j });
       }
     }
+
+    for (const components of considGroups.values()) {
+      considerationFulfillments.push(components);
+    }
+
+    log(`[batch-seaport] Fulfillment groups: ${offerFulfillments.length} offer, ${considerationFulfillments.length} consideration (aggregated from ${advancedOrders.reduce((s, o) => s + (o.parameters.consideration?.length || 0), 0)} raw consideration items)`, "opensea");
 
     const iface = new ethers.Interface(SEAPORT_FULFILL_AVAILABLE_ABI);
     const encoded = iface.encodeFunctionData("fulfillAvailableAdvancedOrders", [
