@@ -399,9 +399,9 @@ export function constructBatchSeaportTransaction(
       }
     }
 
-    for (const components of considGroups.values()) {
+    Array.from(considGroups.values()).forEach(components => {
       considerationFulfillments.push(components);
-    }
+    });
 
     log(`[batch-seaport] Fulfillment groups: ${offerFulfillments.length} offer, ${considerationFulfillments.length} consideration (aggregated from ${advancedOrders.reduce((s, o) => s + (o.parameters.consideration?.length || 0), 0)} raw consideration items)`, "opensea");
 
@@ -460,6 +460,9 @@ export async function getFulfillmentData(
     if (!res.ok) {
       const text = await res.text();
       log(`OpenSea fulfillment failed for order ${orderHash}: ${res.status} - ${text}`, "opensea");
+      if (res.status === 404 || res.status === 400) {
+        return { _error: "not_found", status: res.status };
+      }
       return null;
     }
 

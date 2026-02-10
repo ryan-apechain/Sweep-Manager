@@ -626,15 +626,26 @@ function PurchaseQueueSection({ sweepId, sweep }: { sweepId: string; sweep: Swee
       const totalQueued: number = data?.totalQueued || 0;
       const mode: string = data?.mode || "individual";
       const batchTransaction = data?.batchTransaction;
+      const expiredCount: number = data?.expiredCount || 0;
 
       if (items.length === 0) {
-        const desc = totalQueued > 0 && fulfillErrors.length > 0
-          ? `${totalQueued} queued items failed to get fulfillment data. First error: ${fulfillErrors[0]?.split(': ').slice(-1)[0] || 'Unknown error'}`
-          : "All queued items have been processed or none are available.";
-        toast({ title: "No purchases to execute", description: desc, variant: fulfillErrors.length > 0 ? "destructive" : "default" });
+        const desc = expiredCount > 0
+          ? `${expiredCount} listing${expiredCount !== 1 ? "s were" : " was"} no longer available on OpenSea (already sold or cancelled). They've been removed from your queue.`
+          : totalQueued > 0 && fulfillErrors.length > 0
+            ? `${totalQueued} queued items failed to get fulfillment data. First error: ${fulfillErrors[0]?.split(': ').slice(-1)[0] || 'Unknown error'}`
+            : "All queued items have been processed or none are available.";
+        toast({ title: "No purchases to execute", description: desc, variant: expiredCount > 0 ? "default" : fulfillErrors.length > 0 ? "destructive" : "default" });
         setProgress(null);
         isExecutingRef.current = false;
+        invalidateAll();
         return;
+      }
+
+      if (expiredCount > 0) {
+        toast({
+          title: `${expiredCount} listing${expiredCount !== 1 ? "s" : ""} expired`,
+          description: `${expiredCount} item${expiredCount !== 1 ? "s were" : " was"} no longer available and removed from queue. Proceeding with ${items.length} valid item${items.length !== 1 ? "s" : ""}.`,
+        });
       }
 
       const tokenIds = items.map(i => `#${i.tokenId}`).join(", ");

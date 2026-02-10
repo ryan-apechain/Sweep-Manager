@@ -131,14 +131,17 @@ export async function registerRoutes(
         walletAddress
       );
 
-      if (!fulfillment) {
-        await storage.updatePurchaseStatus(purchaseId, "failed");
-        return res.status(502).json({ message: "Failed to get fulfillment data from OpenSea" });
+      if (!fulfillment || fulfillment._error) {
+        if (fulfillment?._error === "not_found") {
+          await storage.updatePurchaseStatus(purchaseId, "expired");
+          return res.status(502).json({ message: "This listing is no longer available on OpenSea (likely already sold or cancelled)" });
+        }
+        return res.status(502).json({ message: "Failed to get fulfillment data from OpenSea — try again shortly" });
       }
 
       const txn = fulfillment?.fulfillment_data?.transaction;
       if (!txn) {
-        return res.status(502).json({ message: "Fulfillment response missing transaction data" });
+        return res.status(502).json({ message: "Fulfillment response missing transaction data — try again shortly" });
       }
 
       console.log(`[fulfill] Got fulfillment for purchase ${purchaseId}, target=${txn.to}, value=${txn.value}, hasData=${!!txn.data}`);
@@ -203,6 +206,7 @@ export async function registerRoutes(
 
       const items: Array<{ purchaseId: string; tokenId: string; price: string; fulfillment: any }> = [];
       const errors: string[] = [];
+      let expiredCount = 0;
 
       for (const purchase of purchases) {
         try {
@@ -214,34 +218,36 @@ export async function registerRoutes(
             walletAddress
           );
 
-          if (!fulfillment) {
-            const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): OpenSea returned no fulfillment data`;
-            console.log(`[batch-fulfill] ${msg}`);
-            errors.push(msg);
+          if (!fulfillment || fulfillment._error) {
+            if (fulfillment?._error === "not_found") {
+              await storage.updatePurchaseStatus(purchase.id, "expired");
+              expiredCount++;
+              const msg = `Token #${purchase.tokenId}: listing no longer available`;
+              console.log(`[batch-fulfill] ${msg}`);
+              errors.push(msg);
+            } else {
+              const msg = `Token #${purchase.tokenId}: temporary API error, will retry`;
+              console.log(`[batch-fulfill] ${msg}`);
+              errors.push(msg);
+            }
             continue;
           }
 
           const txn = fulfillment?.fulfillment_data?.transaction;
-          if (!txn) {
-            const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): fulfillment response missing transaction`;
+          if (!txn || !txn.to || !txn.data) {
+            const msg = `Token #${purchase.tokenId}: fulfillment missing transaction data`;
             console.log(`[batch-fulfill] ${msg}`);
             errors.push(msg);
             continue;
           }
 
-          if (txn.to && txn.data) {
-            console.log(`[batch-fulfill] Got fulfillment for purchase ${purchase.id}, target=${txn.to}, value=${txn.value}`);
-            items.push({
-              purchaseId: purchase.id,
-              tokenId: purchase.tokenId,
-              price: purchase.price,
-              fulfillment,
-            });
-          } else {
-            const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): missing target address or calldata`;
-            console.log(`[batch-fulfill] ${msg}`);
-            errors.push(msg);
-          }
+          console.log(`[batch-fulfill] Got fulfillment for purchase ${purchase.id}, target=${txn.to}, value=${txn.value}`);
+          items.push({
+            purchaseId: purchase.id,
+            tokenId: purchase.tokenId,
+            price: purchase.price,
+            fulfillment,
+          });
         } catch (err: any) {
           const msg = `Purchase ${purchase.id} (token ${purchase.tokenId}): ${err.message}`;
           console.error(`[batch-fulfill] ${msg}`);
@@ -249,7 +255,7 @@ export async function registerRoutes(
         }
       }
 
-      console.log(`[batch-fulfill] Returning ${items.length} valid items out of ${purchases.length} purchases. Errors: ${errors.length}`);
+      console.log(`[batch-fulfill] Returning ${items.length} valid items out of ${purchases.length} purchases. Expired: ${expiredCount}, Errors: ${errors.length}`);
 
       if (items.length > 1) {
         const batchTx = constructBatchSeaportTransaction(
@@ -272,6 +278,7 @@ export async function registerRoutes(
             items: batchedItems.map(i => ({ purchaseId: i.purchaseId, tokenId: i.tokenId, price: i.price })),
             unbatchedItems: unbatchedItems.length > 0 ? unbatchedItems : undefined,
             errors: errors.length > 0 ? errors : undefined,
+            expiredCount,
             totalQueued: purchases.length,
           });
         } else {
@@ -279,7 +286,7 @@ export async function registerRoutes(
         }
       }
 
-      res.json({ mode: "individual", items, errors: errors.length > 0 ? errors : undefined, totalQueued: purchases.length });
+      res.json({ mode: "individual", items, errors: errors.length > 0 ? errors : undefined, expiredCount, totalQueued: purchases.length });
     } catch (error) {
       console.error("Error in batch fulfillment:", error);
       res.status(500).json({ message: "Failed to process batch fulfillment" });
